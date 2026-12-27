@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -499,5 +500,120 @@ func TestStaticDirectoryListingDisabled(t *testing.T) {
 	rec = doRequest(t, mux, http.MethodGet, "/static/a.txt", "", "", "")
 	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
 		t.Fatalf("/static/a.txt status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOriginSchemeValidation(t *testing.T) {
+	body := `{"username":"admin","password":"wrong"}`
+	originStatus := func(origin string, tlsConn bool, remote string, proto string, trusted []netip.Prefix) int {
+		h, mux, _ := newTestHandler(t)
+		h.trustedProxies = trusted
+		req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
+		req.Host = "wol.local"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		if tlsConn {
+			req.TLS = &tls.ConnectionState{}
+		}
+		if remote != "" {
+			req.RemoteAddr = remote
+		}
+		if proto != "" {
+			req.Header.Set("X-Forwarded-Proto", proto)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// HTTP 服务：仅允许 http Origin。
+	if got := originStatus("https://wol.local", false, "", "", nil); got != http.StatusForbidden {
+		t.Fatalf("cross-scheme origin status = %d, want 403", got)
+	}
+	if got := originStatus("http://wol.local", false, "", "", nil); got != http.StatusUnauthorized {
+		t.Fatalf("same-scheme origin status = %d, want 401", got)
+	}
+	// HTTPS 直连：仅允许 https Origin。
+	if got := originStatus("http://wol.local", true, "", "", nil); got != http.StatusForbidden {
+		t.Fatalf("TLS with http origin status = %d, want 403", got)
+	}
+	if got := originStatus("https://wol.local", true, "", "", nil); got != http.StatusUnauthorized {
+		t.Fatalf("TLS with https origin status = %d, want 401", got)
+	}
+	// 可信代理声明 https 时接受 https Origin；不可信客户端伪造 X-Forwarded-Proto 无效。
+	proxy := []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")}
+	if got := originStatus("https://wol.local", false, "10.0.0.2:1234", "https", proxy); got != http.StatusUnauthorized {
+		t.Fatalf("trusted proxy https origin status = %d, want 401", got)
+	}
+	if got := originStatus("https://wol.local", false, "203.0.113.9:1234", "https", proxy); got != http.StatusForbidden {
+		t.Fatalf("untrusted X-Forwarded-Proto accepted: status=%d", got)
+	}
+}
+
+func TestOverlongPasswordCountedInRateLimit(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	long := `{"username":"admin","password":"` + strings.Repeat("p", 100) + `"}`
+	for i := 0; i < maxLoginFails; i++ {
+		if rec := doRequest(t, mux, http.MethodPost, "/api/login", long, "", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("overlong password attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+	if rec := doRequest(t, mux, http.MethodPost, "/api/login",
+		`{"username":"admin","password":"admin123"}`, "", ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after overlong password attempts, got %d", rec.Code)
+	}
+}
+
+func TestSecureCookieRequiresTrustedProxy(t *testing.T) {
+	body := `{"username":"admin","password":"admin123"}`
+	login := func(h *Handler, mux http.Handler) *http.Response {
+		req := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login status %d: %s", rec.Code, rec.Body.String())
+		}
+		return rec.Result()
+	}
+	h1, mux1, _ := newTestHandler(t)
+	res1 := login(h1, mux1)
+	for _, c := range res1.Cookies() {
+		if c.Name == "token" && c.Secure {
+			t.Fatal("untrusted X-Forwarded-Proto set Secure cookie")
+		}
+	}
+	h2, mux2, _ := newTestHandler(t)
+	h2.trustedProxies = []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}
+	res2 := login(h2, mux2)
+	secure := false
+	for _, c := range res2.Cookies() {
+		if c.Name == "token" && c.Secure {
+			secure = true
+		}
+	}
+	if !secure {
+		t.Fatal("trusted proxy X-Forwarded-Proto=https did not set Secure cookie")
+	}
+}
+
+func TestDeviceFieldLengthLimits(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	longName := `{"name":"` + strings.Repeat("n", model.MaxNameBytes+1) + `","mac":"aa:bb:cc:dd:ee:01"}`
+	if rec := doRequest(t, mux, http.MethodPost, "/api/devices", longName, tok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("long name status = %d, want 400", rec.Code)
+	}
+	longNotes := `{"name":"PC","mac":"aa:bb:cc:dd:ee:01","notes":"` + strings.Repeat("x", model.MaxNotesBytes+1) + `"}`
+	if rec := doRequest(t, mux, http.MethodPost, "/api/devices", longNotes, tok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("long notes status = %d, want 400", rec.Code)
+	}
+	batchLong := `{"items":[{"name":"` + strings.Repeat("n", model.MaxNameBytes+1) + `","mac":"aa:bb:cc:dd:ee:01"}]}`
+	if rec := doRequest(t, mux, http.MethodPost, "/api/devices/batch", batchLong, tok, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("batch long name status = %d, want 400", rec.Code)
+	}
+	ok := `{"name":"` + strings.Repeat("n", model.MaxNameBytes) + `","mac":"aa:bb:cc:dd:ee:01","notes":"` + strings.Repeat("x", model.MaxNotesBytes) + `"}`
+	if rec := doRequest(t, mux, http.MethodPost, "/api/devices", ok, tok, ""); rec.Code != http.StatusCreated {
+		t.Fatalf("boundary-length device status = %d, want 201: %s", rec.Code, rec.Body.String())
 	}
 }

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -25,7 +26,7 @@ func (h *Handler) scanLAN(w http.ResponseWriter, r *http.Request) {
 		cidrs = detected
 	}
 
-	hosts, err := lan.Scan(cidrs)
+	hosts, err := lan.Scan(r.Context(), cidrs)
 	if err != nil {
 		status := http.StatusBadRequest
 		switch {
@@ -33,6 +34,8 @@ func (h *Handler) scanLAN(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 		case errors.Is(err, lan.ErrARP):
 			status = http.StatusInternalServerError
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			status = http.StatusRequestTimeout
 		}
 		writeError(w, status, err.Error())
 		return
@@ -84,6 +87,12 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]model.Device, 0, len(req.Items))
 	for _, it := range req.Items {
+		name := strings.TrimSpace(it.Name)
+		notes := strings.TrimSpace(it.Notes)
+		if len(name) > model.MaxNameBytes || len(notes) > model.MaxNotesBytes {
+			writeError(w, http.StatusBadRequest, "设备名称或备注超过长度上限")
+			return
+		}
 		mac := model.NormalizeMAC(strings.TrimSpace(it.MAC))
 		if !model.ValidMAC(mac) {
 			continue
@@ -92,7 +101,6 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 		if b, err := normalizeBroadcast(it.Broadcast); err == nil {
 			broadcast = b // 非法广播地址时回退默认值
 		}
-		name := strings.TrimSpace(it.Name)
 		if name == "" {
 			name = mac
 		}
@@ -100,7 +108,7 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 			Name:      name,
 			MAC:       mac,
 			Broadcast: broadcast,
-			Notes:     strings.TrimSpace(it.Notes),
+			Notes:     notes,
 		})
 	}
 	if len(items) == 0 {

@@ -177,7 +177,7 @@ func (h *Handler) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 
 		// 防御跨站状态变更请求（SameSite=Lax 之外的补充）。
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if !validOrigin(r) {
+			if !h.validOrigin(r) {
 				writeError(w, http.StatusForbidden, "非法的请求来源")
 				return
 			}
@@ -186,7 +186,31 @@ func (h *Handler) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func validOrigin(r *http.Request) bool {
+// requestScheme 推导请求的对外 scheme。仅当直连地址属于可信代理（WOOL_TRUSTED_PROXIES）时，
+// 才从右向左采信 X-Forwarded-Proto 中首个合法值，与 clientIP 的信任模型保持一致。
+func (h *Handler) requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	if addr, err := netip.ParseAddr(remote); err == nil && h.isTrustedProxy(addr.Unmap()) {
+		for _, raw := range r.Header.Values("X-Forwarded-Proto") {
+			parts := strings.Split(raw, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				p := strings.ToLower(strings.TrimSpace(parts[i]))
+				if p == "http" || p == "https" {
+					return p
+				}
+			}
+		}
+	}
+	return "http"
+}
+
+func (h *Handler) validOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true // 允许 curl/脚本客户端调用 API
@@ -195,7 +219,7 @@ func validOrigin(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	return strings.EqualFold(u.Host, r.Host) && strings.EqualFold(u.Scheme, h.requestScheme(r))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
@@ -491,15 +515,16 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "用户名和密码不能为空")
 		return
 	}
-	// bcrypt 只支持最多 72 字节密码，超长输入不可能匹配任何账号，直接按凭据错误处理。
-	if len(req.Password) > maxPasswordBytes {
-		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
-		return
-	}
 	key := h.loginKey(r, req.Username)
 	ipKey := h.loginIPKey(r)
 	if !h.loginAttemptAllowed(key, ipKey) {
 		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
+		return
+	}
+	// bcrypt 只支持最多 72 字节密码，超长输入不可能匹配任何账号；
+	// 仍需计入上面的失败预留，避免无限发送超长密码绕过限速。
+	if len(req.Password) > maxPasswordBytes {
+		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	admin, version, err := h.store.Authenticate(req.Username, req.Password)
@@ -519,7 +544,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "生成令牌失败")
 		return
 	}
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	secure := h.requestScheme(r) == "https"
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",
 		Value:    token,

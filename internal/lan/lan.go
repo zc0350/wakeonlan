@@ -80,8 +80,12 @@ func DefaultCIDRs() ([]string, error) {
 }
 
 // Scan 扫描给定网段（如 192.168.1.0/24），返回发现的 IP+MAC 列表。
-// 结果按 IP 升序排列，同一 MAC 只保留一个条目，组播/广播 MAC 已过滤。
-func Scan(cidrs []string) ([]Host, error) {
+// 全流程响应 ctx 取消（客户端断开或服务关闭时及时退出）。
+// 结果按 IP 升序排列，同一 MAC 只保留一个条目，全零/组播/广播 MAC 已过滤。
+func Scan(ctx context.Context, cidrs []string) ([]Host, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	select {
 	case scanSem <- struct{}{}:
 		defer func() { <-scanSem }()
@@ -113,11 +117,15 @@ func Scan(cidrs []string) ([]Host, error) {
 		return nil, errors.New("网段内没有可扫描的主机地址")
 	}
 
-	probeAll(targets)
+	probeAll(ctx, targets)
 	// 等待 ARP 应答在内核中汇聚完成。
-	time.Sleep(600 * time.Millisecond)
+	select {
+	case <-time.After(600 * time.Millisecond):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
-	entries, err := readARP()
+	entries, err := readARP(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +142,7 @@ func Scan(cidrs []string) ([]Host, error) {
 			continue
 		}
 		mac := model.NormalizeMAC(e.mac)
-		if mac == "" || isBroadcastOrMulticastMAC(mac) {
+		if !model.ValidMAC(mac) || isBroadcastOrMulticastMAC(mac) {
 			continue
 		}
 		if seenMAC[mac] {
@@ -144,7 +152,7 @@ func Scan(cidrs []string) ([]Host, error) {
 		out = append(out, Host{IP: e.ip, MAC: mac})
 	}
 
-	resolveHostnames(out)
+	resolveHostnames(ctx, out)
 	sort.Slice(out, func(i, j int) bool { return ipLess(out[i].IP, out[j].IP) })
 	return out, nil
 }
@@ -193,8 +201,8 @@ func hostIPs(ipnet *net.IPNet) []net.IP {
 // probeAll 并发向各 IP 的 UDP 9 端口写入 1 字节，触发内核 ARP 解析。
 // 目标端口无需有进程监听；即使包被丢弃，ARP 解析也已经发生。
 // 整体探测预算 5s，避免大量不可达路由导致请求悬挂。
-func probeAll(ips []net.IP) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func probeAll(parent context.Context, ips []net.IP) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	sem := make(chan struct{}, 128)
@@ -236,7 +244,7 @@ func probeAll(ips []net.IP) {
 // 每个 goroutine 只写入独立的 names 切片（互斥锁保护），不直接触碰 hosts；
 // 阶段等待（或超时）结束后由主 goroutine 一次性把 names 拷贝进 hosts，
 // 因此即使个别解析在超时后才返回，也不会与 Scan 后续的排序/序列化产生数据竞争。
-func resolveHostnames(hosts []Host) {
+func resolveHostnames(ctx context.Context, hosts []Host) {
 	if len(hosts) == 0 {
 		return
 	}
@@ -254,11 +262,11 @@ func resolveHostnames(hosts []Host) {
 		wg.Add(1)
 		go func(i int, ip string) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+			lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
 			defer cancel()
 			// 使用系统解析器（Windows 上可利用 NetBIOS/DNS 缓存拿到主机名），
 			// 即使个别查询不受 ctx 控制拖尾，外层总预算也会保证整体时长。
-			resolved, err := lookup(ctx, ip)
+			resolved, err := lookup(lookupCtx, ip)
 			if err != nil || len(resolved) == 0 {
 				return
 			}
@@ -279,6 +287,8 @@ func resolveHostnames(hosts []Host) {
 	}()
 	select {
 	case <-done:
+	case <-ctx.Done():
+		return
 	case <-time.After(hostnameStageTimeout):
 		// 放弃等待，已解析到的保留，未完成的主机名留空。
 	}

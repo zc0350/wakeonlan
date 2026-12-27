@@ -58,14 +58,14 @@ func TestScanBusyReturnsErrBusy(t *testing.T) {
 		<-scanSem
 		<-scanSem
 	}()
-	if _, err := Scan([]string{"192.168.1.0/24"}); !errors.Is(err, ErrBusy) {
+	if _, err := Scan(context.Background(), []string{"192.168.1.0/24"}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("Scan when busy err = %v, want ErrBusy", err)
 	}
 }
 
 func TestScanRejectsHugeCIDRWithoutAllocating(t *testing.T) {
 	for _, cidr := range []string{"0.0.0.0/0", "10.0.0.0/8", "192.168.0.0/16"} {
-		if _, err := Scan([]string{cidr}); err == nil {
+		if _, err := Scan(context.Background(), []string{cidr}); err == nil {
 			t.Errorf("expected error for %s", cidr)
 		}
 	}
@@ -74,8 +74,16 @@ func TestScanRejectsHugeCIDRWithoutAllocating(t *testing.T) {
 	for i := range many {
 		many[i] = fmt.Sprintf("10.0.%d.0/24", i)
 	}
-	if _, err := Scan(many); err == nil {
+	if _, err := Scan(context.Background(), many); err == nil {
 		t.Error("expected error when cumulative hosts exceed limit")
+	}
+}
+
+func TestScanRespectsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Scan(ctx, []string{"192.168.1.0/24"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Scan err = %v, want context.Canceled", err)
 	}
 }
 
@@ -118,7 +126,7 @@ func TestResolveHostnamesTimeoutDoesNotTouchHosts(t *testing.T) {
 	hostnameStageTimeout = 30 * time.Millisecond
 	hosts := []Host{{IP: "192.168.1.10"}}
 	start := time.Now()
-	resolveHostnames(hosts)
+	resolveHostnames(context.Background(), hosts)
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("resolveHostnames blocked too long: %v", elapsed)
 	}
@@ -143,8 +151,33 @@ func TestResolveHostnamesSuccess(t *testing.T) {
 		return nil, fmt.Errorf("not found")
 	}
 	hosts := []Host{{IP: "192.168.1.10"}, {IP: "192.168.1.11"}}
-	resolveHostnames(hosts)
+	resolveHostnames(context.Background(), hosts)
 	if hosts[0].Hostname != "my-pc.lan" || hosts[1].Hostname != "" {
 		t.Fatalf("unexpected hostnames: %+v", hosts)
+	}
+}
+
+func TestResolveHostnamesRespectsContextCancel(t *testing.T) {
+	oldLookup, oldStage := lookupAddr, hostnameStageTimeout
+	defer func() {
+		lookupAddr, hostnameStageTimeout = oldLookup, oldStage
+	}()
+	gate := make(chan struct{})
+	defer close(gate)
+	lookupAddr = func(ctx context.Context, ip string) ([]string, error) {
+		<-gate
+		return nil, nil
+	}
+	hostnameStageTimeout = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	hosts := []Host{{IP: "192.168.1.10"}}
+	start := time.Now()
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	resolveHostnames(ctx, hosts)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("resolveHostnames ignored canceled context: %v", elapsed)
 	}
 }

@@ -19,3 +19,6 @@ var ErrInvalidMAC = errors.New("invalid MAC address")
 
 // ErrInvalidUsername 表示管理员用户名为空或超过长度上限。
 var ErrInvalidUsername = errors.New("invalid username")
+
+// ErrInvalidField 表示设备名称/备注等字段为空或超过长度上限。
+var ErrInvalidField = errors.New("invalid device field")

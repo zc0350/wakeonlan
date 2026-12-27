@@ -13,11 +13,17 @@ import (
 // readARP 通过解析 `arp -a` 输出读取 Windows ARP 表。
 // 数据行格式：192.168.1.1          aa-bb-cc-dd-ee-ff     动态
 // 中文系统的类型列为 GBK 编码可能乱码，但 IP/MAC 为 ASCII 不受影响。
-func readARP() ([]arpEntry, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), arpCommandTimeout)
+func readARP(parent context.Context) ([]arpEntry, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, arpCommandTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "arp", "-a").Output()
 	if err != nil {
+		if parent.Err() != nil {
+			return nil, parent.Err()
+		}
 		return nil, fmt.Errorf("%w（执行 arp -a 失败）: %v", ErrARP, err)
 	}
 	re := regexp.MustCompile(

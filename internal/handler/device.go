@@ -50,9 +50,16 @@ func normalizeBroadcast(raw string) (string, error) {
 // validate 校验设备字段，返回规范化后的数据或错误。
 func (r *deviceRequest) validate() error {
 	r.Name = strings.TrimSpace(r.Name)
+	r.Notes = strings.TrimSpace(r.Notes)
 	r.MAC = model.NormalizeMAC(strings.TrimSpace(r.MAC))
 	if r.Name == "" {
 		return errors.New("设备名称不能为空")
+	}
+	if len(r.Name) > model.MaxNameBytes {
+		return errors.New("设备名称不能超过 128 字节")
+	}
+	if len(r.Notes) > model.MaxNotesBytes {
+		return errors.New("备注不能超过 1024 字节")
 	}
 	if _, err := model.ParseMAC(r.MAC); err != nil {
 		return errors.New("MAC 地址格式不正确（需为 6 字节以太网地址）")
@@ -90,6 +97,10 @@ func (h *Handler) createDevice(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, db.ErrInvalidMAC) {
 			writeError(w, http.StatusBadRequest, "MAC 地址格式不正确（需为 6 字节以太网地址）")
+			return
+		}
+		if errors.Is(err, db.ErrInvalidField) {
+			writeError(w, http.StatusBadRequest, "设备名称或备注不符合长度要求")
 			return
 		}
 		if errors.Is(err, db.ErrDuplicate) {

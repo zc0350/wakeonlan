@@ -81,12 +81,6 @@ func Open(cfg *config.Config) (*Store, error) {
 	} else if err := json.Unmarshal(raw, &s.data); err != nil {
 		return nil, fmt.Errorf("解析数据文件 %s 失败（文件可能被手工改坏，可尝试恢复同目录的 .bak）: %w", s.path, err)
 	}
-	// 已存在的数据文件若没有任何管理员，绝不自动重建默认弱口令账号，
-	// 否则清空 admins（误编辑/篡改）即可让 admin/admin123 复活。
-	if !freshInstall && len(s.data.Admins) == 0 {
-		return nil, fmt.Errorf("数据文件 %s 中没有任何管理员，拒绝重建默认账号；请从同目录 .bak 恢复或手工添加管理员", s.path)
-	}
-
 	// 确保切片非 nil，落盘时输出 [] 而不是 null。
 	if s.data.Devices == nil {
 		s.data.Devices = []model.Device{}
@@ -95,8 +89,54 @@ func Open(cfg *config.Config) (*Store, error) {
 		s.data.Admins = []adminRecord{}
 	}
 
-	// 补写 server 配置段，让监听端口在数据文件中可见、可手工修改。
+	// 校验并清理已有数据文件：绝不自动重建默认弱口令账号，也不加载非法管理员
+	// （重复用户名、空哈希）或非法/全零 MAC、超长字段的设备记录。
 	needSave := false
+	if !freshInstall {
+		validAdmins := make([]adminRecord, 0, len(s.data.Admins))
+		seenAdmin := make(map[string]bool, len(s.data.Admins))
+		for _, a := range s.data.Admins {
+			u := strings.TrimSpace(a.Username)
+			if u == "" || len(u) > model.MaxUsernameBytes || a.PasswordHash == "" {
+				return nil, fmt.Errorf("数据文件 %s 中存在非法管理员记录，拒绝启动；请从同目录 .bak 恢复或手工修复", s.path)
+			}
+			key := strings.ToLower(u)
+			if seenAdmin[key] {
+				needSave = true // 大小写重复管理员：保留首次出现的记录
+				continue
+			}
+			seenAdmin[key] = true
+			if a.Username != u {
+				needSave = true
+				a.Username = u
+			}
+			validAdmins = append(validAdmins, a)
+		}
+		s.data.Admins = validAdmins
+		if len(s.data.Admins) == 0 {
+			return nil, fmt.Errorf("数据文件 %s 中没有任何管理员，拒绝重建默认账号；请从同目录 .bak 恢复或手工添加管理员", s.path)
+		}
+
+		validDevices := make([]model.Device, 0, len(s.data.Devices))
+		seenMAC := make(map[string]bool, len(s.data.Devices))
+		for _, d := range s.data.Devices {
+			mac := model.NormalizeMAC(d.MAC)
+			name := strings.TrimSpace(d.Name)
+			notes := strings.TrimSpace(d.Notes)
+			if !model.ValidMAC(mac) || seenMAC[mac] || name == "" ||
+				len(name) > model.MaxNameBytes || len(notes) > model.MaxNotesBytes {
+				needSave = true
+				continue
+			}
+			if d.MAC != mac || d.Name != name || d.Notes != notes {
+				needSave = true
+				d.MAC, d.Name, d.Notes = mac, name, notes
+			}
+			seenMAC[mac] = true
+			validDevices = append(validDevices, d)
+		}
+		s.data.Devices = validDevices
+	}
 	if s.data.Server == nil {
 		s.data.Server = &ServerConfig{Listen: config.DefaultListenAddr}
 		needSave = true
@@ -502,6 +542,9 @@ func (s *Store) CreateDevice(d *model.Device) (int64, error) {
 	if !model.ValidMAC(d.MAC) {
 		return 0, ErrInvalidMAC
 	}
+	if strings.TrimSpace(d.Name) == "" || !model.ValidDeviceFields(d.Name, d.Notes) {
+		return 0, ErrInvalidField
+	}
 	mac := model.NormalizeMAC(d.MAC)
 	now := time.Now().UTC()
 	var created model.Device
@@ -541,7 +584,9 @@ func (s *Store) CreateDevices(items []model.Device) ([]model.Device, error) {
 		}
 		for _, it := range items {
 			mac := model.NormalizeMAC(it.MAC)
-			if !model.ValidMAC(mac) || existing[mac] {
+			it.Name = strings.TrimSpace(it.Name)
+			it.Notes = strings.TrimSpace(it.Notes)
+			if !model.ValidMAC(mac) || existing[mac] || it.Name == "" || !model.ValidDeviceFields(it.Name, it.Notes) {
 				continue
 			}
 			it.ID = s.nextDeviceID()
@@ -597,6 +642,9 @@ func (s *Store) GetDevice(id int64) (*model.Device, bool) {
 func (s *Store) UpdateDevice(d *model.Device) error {
 	if !model.ValidMAC(d.MAC) {
 		return ErrInvalidMAC
+	}
+	if strings.TrimSpace(d.Name) == "" || !model.ValidDeviceFields(d.Name, d.Notes) {
+		return ErrInvalidField
 	}
 	mac := model.NormalizeMAC(d.MAC)
 	var updated model.Device

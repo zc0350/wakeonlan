@@ -7,8 +7,15 @@ import (
 	"time"
 )
 
-// MaxUsernameBytes 是管理员用户名允许的最大字节数（按 UTF-8 字节计）。
-const MaxUsernameBytes = 64
+const (
+	// MaxUsernameBytes 是管理员用户名允许的最大字节数（按 UTF-8 字节计）。
+	MaxUsernameBytes = 64
+	// MaxNameBytes / MaxNotesBytes 是设备名称与备注的最大字节数。
+	MaxNameBytes  = 128
+	MaxNotesBytes = 1024
+	// ZeroMAC 是全零 MAC，不代表任何真实网卡，不能作为 WOL 设备。
+	ZeroMAC = "00:00:00:00:00:00"
+)
 
 // ParseMAC 解析并校验 6 字节以太网 MAC 地址；EUI-64 等非 6 字节地址会被拒绝，
 // 因为 Wake-on-LAN 魔术包只支持 6 字节 MAC。
@@ -23,10 +30,24 @@ func ParseMAC(mac string) (net.HardwareAddr, error) {
 	return parsed, nil
 }
 
-// ValidMAC 判断是否为合法的 6 字节以太网 MAC 地址。
+// ValidMAC 判断是否为可用于 WOL 的 6 字节以太网 MAC：
+// 拒绝 EUI-64 等非 6 字节地址以及全零地址（既非真实设备，也会在 ARP 表中伪装为未解析条目）。
 func ValidMAC(mac string) bool {
-	_, err := ParseMAC(mac)
-	return err == nil
+	parsed, err := ParseMAC(mac)
+	if err != nil {
+		return false
+	}
+	for _, b := range parsed {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidDeviceFields 校验设备名称与备注的长度上限（按 UTF-8 字节计）。
+func ValidDeviceFields(name, notes string) bool {
+	return len(strings.TrimSpace(name)) <= MaxNameBytes && len(strings.TrimSpace(notes)) <= MaxNotesBytes
 }
 
 // NormalizeMAC 将 MAC 地址规范化为冒号分隔的大写形式（如 AA:BB:CC:DD:EE:FF）。

@@ -258,4 +258,101 @@ func TestStoreRejectsEUI64MAC(t *testing.T) {
 	if err != nil || len(created) != 0 {
 		t.Fatalf("expected EUI-64 MAC skipped, got created=%d err=%v", len(created), err)
 	}
+	if _, err := s.CreateDevice(&model.Device{Name: "Zero", MAC: "00:00:00:00:00:00"}); !errors.Is(err, ErrInvalidMAC) {
+		t.Fatalf("expected zero MAC rejected on create, got %v", err)
+	}
+}
+
+func TestStoreEnforcesDeviceFieldLimits(t *testing.T) {
+	s := newStore(t)
+	longName := strings.Repeat("n", model.MaxNameBytes+1)
+	longNotes := strings.Repeat("x", model.MaxNotesBytes+1)
+	if _, err := s.CreateDevice(&model.Device{Name: longName, MAC: "AA:BB:CC:DD:EE:01"}); !errors.Is(err, ErrInvalidField) {
+		t.Fatalf("long name create err = %v, want ErrInvalidField", err)
+	}
+	if _, err := s.CreateDevice(&model.Device{Name: "PC", MAC: "AA:BB:CC:DD:EE:01", Notes: longNotes}); !errors.Is(err, ErrInvalidField) {
+		t.Fatalf("long notes create err = %v, want ErrInvalidField", err)
+	}
+	if _, err := s.CreateDevice(&model.Device{Name: "PC", MAC: "AA:BB:CC:DD:EE:01"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateDevice(&model.Device{ID: 1, Name: longName, MAC: "AA:BB:CC:DD:EE:01"}); !errors.Is(err, ErrInvalidField) {
+		t.Fatalf("long name update err = %v, want ErrInvalidField", err)
+	}
+	created, err := s.CreateDevices([]model.Device{
+		{Name: longName, MAC: "AA:BB:CC:DD:EE:02"},
+		{Name: "OK", MAC: "AA:BB:CC:DD:EE:03"},
+	})
+	if err != nil || len(created) != 1 || created[0].MAC != "AA:BB:CC:DD:EE:03" {
+		t.Fatalf("batch field limit: created=%+v err=%v", created, err)
+	}
+}
+
+func TestOpenCleansDuplicatesAndInvalidRecords(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "wol.json")
+	raw := `{
+  "devices": [
+    {"id":1,"name":"Zero","mac":"00:00:00:00:00:00"},
+    {"id":2,"name":"EUI64","mac":"aa:bb:cc:dd:ee:ff:00:11"},
+    {"id":3,"name":"A","mac":"aa-bb-cc-dd-ee-01"},
+    {"id":4,"name":"Dup","mac":"AA:BB:CC:DD:EE:01"},
+    {"id":5,"name":"` + strings.Repeat("n", model.MaxNameBytes+1) + `","mac":"aa:bb:cc:dd:ee:02"},
+    {"id":6,"name":"OK","mac":"aa:bb:cc:dd:ee:03"}
+  ],
+  "admins": [
+    {"id":1,"username":"admin","password_hash":"` + DummyHash + `","token_version":1},
+    {"id":2,"username":"ADMIN","password_hash":"` + DummyHash + `","token_version":1},
+    {"id":3,"username":" Bob ","password_hash":"` + DummyHash + `","token_version":1}
+  ]
+}`
+	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(&config.Config{DBPath: p, DefaultAdmin: "admin", DefaultPassword: "admin123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admins := s.ListAdmins()
+	if len(admins) != 2 || admins[0].Username != "admin" || admins[1].Username != "Bob" {
+		t.Fatalf("admins not cleaned: %+v", admins)
+	}
+	devs := s.ListDevices()
+	if len(devs) != 2 || devs[0].MAC != "AA:BB:CC:DD:EE:01" || devs[1].MAC != "AA:BB:CC:DD:EE:03" {
+		t.Fatalf("devices not cleaned: %+v", devs)
+	}
+	// 清理结果已持久化，重启后数据一致。
+	s2, err := Open(&config.Config{DBPath: p, DefaultAdmin: "admin", DefaultPassword: "admin123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s2.ListAdmins()) != 2 || len(s2.ListDevices()) != 2 {
+		t.Fatal("cleaned records were not persisted")
+	}
+	raw2, _ := os.ReadFile(p)
+	if strings.Contains(string(raw2), "00:00:00:00:00:00") || strings.Contains(string(raw2), `"ADMIN"`) {
+		t.Fatalf("invalid records remain on disk: %s", raw2)
+	}
+}
+
+func TestOpenRejectsInvalidAdminRecords(t *testing.T) {
+	for name, admins := range map[string]string{
+		"empty username": `[{"id":1,"username":"  ","password_hash":"` + DummyHash + `"}]`,
+		"empty hash":     `[{"id":1,"username":"admin","password_hash":""}]`,
+		"long username":  `[{"id":1,"username":"` + strings.Repeat("a", model.MaxUsernameBytes+1) + `","password_hash":"` + DummyHash + `"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "wol.json")
+			raw := `{"devices":[],"admins":` + admins + `}`
+			if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(&config.Config{DBPath: p, DefaultAdmin: "admin", DefaultPassword: "admin123"}); err == nil {
+				t.Fatal("expected error for invalid admin record")
+			}
+			got, _ := os.ReadFile(p)
+			if string(got) != raw {
+				t.Fatal("data file was modified on rejected open")
+			}
+		})
+	}
 }
