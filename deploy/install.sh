@@ -13,10 +13,11 @@ set -euo pipefail
 
 APP_USER="wol"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-# 优先使用 deploy/wol-server；否则回退到源码目录专用编译输出目录 build/ 下的 Linux 产物。
-BIN_SRC="$SCRIPT_DIR/wol-server"
-if [[ ! -f "$BIN_SRC" && -f "$SCRIPT_DIR/../build/wol-server-linux-amd64" ]]; then
-  BIN_SRC="$SCRIPT_DIR/../build/wol-server-linux-amd64"
+# 优先使用源码目录专用编译输出 build/wol-server-linux-amd64（最新构建），
+# 不存在时回退到 deploy/wol-server（仅上传 deploy 目录的独立部署场景）。
+BIN_SRC="$SCRIPT_DIR/../build/wol-server-linux-amd64"
+if [[ ! -f "$BIN_SRC" ]]; then
+  BIN_SRC="$SCRIPT_DIR/wol-server"
 fi
 BIN_DST="/usr/local/bin/wol-server"
 DATA_DIR="/var/local/wol"
