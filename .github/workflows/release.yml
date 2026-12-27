@@ -45,6 +45,10 @@ jobs:
             goarch: amd64
             ext: .exe
             archive: zip
+          - goos: windows
+            goarch: arm64
+            ext: .exe
+            archive: zip
     steps:
       - uses: actions/checkout@v7
 

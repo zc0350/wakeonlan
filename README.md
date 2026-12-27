@@ -29,7 +29,7 @@ tar xzf wol-server-linux-amd64.tar.gz
 ./wol-server-linux-amd64
 ```
 
-Windows 下载 `wol-server-windows-amd64.zip` 解压后运行 `wol-server-windows-amd64.exe`。
+Windows 下载 `wol-server-windows-amd64.zip` 或 `wol-server-windows-arm64.zip`，解压后运行对应的 `.exe`。
 
 ### 方式二：源码编译
 
@@ -167,6 +167,7 @@ go build -trimpath -ldflags="-s -w" -o build/wol-server .
 # 交叉编译 Linux（与发版流水线一致的产物命名）
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-linux-amd64 .
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-windows-amd64.exe .
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-windows-arm64.exe .
 ```
 
 `build/` 是本地编译输出的专用目录（已 gitignore，仅保留 `.gitkeep`）。
@@ -174,7 +175,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o b
 本项目已配置 GitHub Actions：
 
 - **CI**（`.github/workflows/ci.yml`）：每次推送/PR 自动 `go vet` + `go test -race` + `go build`（Linux 与 Windows 交叉检查）；
-- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签自动先跑检查，再交叉编译三个平台（linux/amd64、linux/arm64、windows/amd64）到 `build/`，打包并生成 SHA256 校验和，自动发布到 Releases。发版只需：
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签自动先跑检查，再交叉编译四个平台（linux/amd64、linux/arm64、windows/amd64、windows/arm64）到 `build/`，打包并生成 SHA256 校验和，自动发布到 Releases。发版只需：
 
 ```bash
 git tag vX.Y.Z && git push origin vX.Y.Z
