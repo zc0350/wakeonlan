@@ -3,10 +3,12 @@ package handler
 import (
 	"embed"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"wol/internal/config"
@@ -158,5 +160,113 @@ func TestLoginRateLimit(t *testing.T) {
 	if rec := doRequest(t, mux, http.MethodPost, "/api/login",
 		`{"username":"admin","password":"admin123"}`, "", ""); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after repeated failures, got %d", rec.Code)
+	}
+}
+
+func TestLoginRateLimitConcurrent(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	const n = 20
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec := doRequest(t, mux, http.MethodPost, "/api/login",
+				`{"username":"admin","password":"wrong"}`, "", "")
+			codes[i] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+	unauth, limited := 0, 0
+	for _, c := range codes {
+		switch c {
+		case http.StatusUnauthorized:
+			unauth++
+		case http.StatusTooManyRequests:
+			limited++
+		default:
+			t.Fatalf("unexpected status %d", c)
+		}
+	}
+	if unauth != maxLoginFails || limited != n-maxLoginFails {
+		t.Fatalf("concurrent login limit bypass: 401=%d 429=%d, want %d/%d",
+			unauth, limited, maxLoginFails, n-maxLoginFails)
+	}
+}
+
+func TestLoginIPRateLimit(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	for i := 0; i < maxIPLoginFails; i++ {
+		body := fmt.Sprintf(`{"username":"user%d","password":"wrong"}`, i)
+		if rec := doRequest(t, mux, http.MethodPost, "/api/login", body, "", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status %d", i+1, rec.Code)
+		}
+	}
+	if rec := doRequest(t, mux, http.MethodPost, "/api/login",
+		`{"username":"admin","password":"admin123"}`, "", ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected IP-level 429, got %d", rec.Code)
+	}
+}
+
+func TestLogoutWithInvalidCookieAndValidBearer(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	req := httptest.NewRequest(http.MethodPost, "/api/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "token", Value: "invalid-cookie-token"})
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout status %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRequest(t, mux, http.MethodGet, "/api/me", "", tok, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bearer token still valid after logout: %d", rec.Code)
+	}
+}
+
+func TestChangeOwnPasswordRateLimit(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	body := `{"old_password":"wrong","new_password":"newpass123"}`
+	for i := 0; i < maxPwdFails; i++ {
+		if rec := doRequest(t, mux, http.MethodPut, "/api/admins/me/password", body, tok, ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("attempt %d status %d", i+1, rec.Code)
+		}
+	}
+	if rec := doRequest(t, mux, http.MethodPut, "/api/admins/me/password", body, tok, ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on password attempts, got %d", rec.Code)
+	}
+	_ = loginToken(t, mux, "admin", "admin123")
+}
+
+func TestEUI64MACRejected(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	rec := doRequest(t, mux, http.MethodPost, "/api/devices",
+		`{"name":"PC","mac":"aa:bb:cc:dd:ee:ff:00:11"}`, tok, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("create EUI-64 MAC status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	rec = doRequest(t, mux, http.MethodPost, "/api/devices/batch",
+		`{"items":[{"name":"PC","mac":"aa:bb:cc:dd:ee:ff:00:11"}]}`, tok, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch status %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Created int `json:"created"`
+		Skipped int `json:"skipped"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.Created != 0 || out.Skipped != 1 {
+		t.Fatalf("EUI-64 MAC not skipped: %+v", out)
+	}
+}
+
+func TestCacheControlNoStore(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	rec := doRequest(t, mux, http.MethodGet, "/login", "", "", "")
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 }

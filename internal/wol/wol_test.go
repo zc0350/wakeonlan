@@ -46,3 +46,23 @@ func TestOptionsDefaultsAndLimits(t *testing.T) {
 		t.Fatalf("custom Options = (%d, %v)", o.attempts(), o.interval())
 	}
 }
+
+func TestEffectiveAttemptsDurationBudget(t *testing.T) {
+	cases := []struct {
+		name string
+		opts Options
+		want int
+	}{
+		{"default", Options{}, DefaultAttempts},
+		{"short", Options{Attempts: 5, Interval: 100 * time.Millisecond}, 5},
+		{"oversized", Options{Attempts: 20, Interval: 5 * time.Second}, 7}, // 6×5s=30s
+	}
+	for _, c := range cases {
+		if got := effectiveAttempts(c.opts); got != c.want {
+			t.Errorf("%s: effectiveAttempts = %d, want %d", c.name, got, c.want)
+		}
+	}
+	if got := (Options{Attempts: 20, Interval: 5 * time.Second}); time.Duration(effectiveAttempts(got)-1)*got.interval() > MaxWakeDuration {
+		t.Fatal("duration budget exceeded")
+	}
+}

@@ -26,6 +26,10 @@ const maxAttempts = 20
 // maxInterval 是发送间隔的防呆上限。
 const maxInterval = 5 * time.Second
 
+// MaxWakeDuration 是单次唤醒发包的最大持续时长（不含单次写耗时），
+// 防止极端配置（如 20 次 × 5s）超过 HTTP 写超时导致请求悬挂。
+const MaxWakeDuration = 30 * time.Second
+
 // Options 控制魔术包的发送行为。零值/非法字段自动回退到包级默认值。
 type Options struct {
 	// Attempts 是魔术包发送次数；<=0 时使用 DefaultAttempts，超过 20 按 20 处理。
@@ -53,6 +57,18 @@ func (o Options) interval() time.Duration {
 	default:
 		return o.Interval
 	}
+}
+
+// effectiveAttempts 在发包次数与间隔确定后，进一步约束总跨度不超过 MaxWakeDuration。
+func effectiveAttempts(o Options) int {
+	attempts, interval := o.attempts(), o.interval()
+	if attempts > 1 {
+		maxSpans := int64(MaxWakeDuration / interval)
+		if int64(attempts-1) > maxSpans {
+			return int(maxSpans) + 1
+		}
+	}
+	return attempts
 }
 
 // Wake 向指定广播地址发送目标 MAC 的唤醒魔术包。
@@ -96,7 +112,7 @@ func Wake(macStr, broadcast string, opts Options) error {
 		return fmt.Errorf("设置 SO_BROADCAST: %w", sockErr)
 	}
 
-	attempts := opts.attempts()
+	attempts := effectiveAttempts(opts)
 	interval := opts.interval()
 	var lastErr error
 	for i := 0; i < attempts; i++ {

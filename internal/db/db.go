@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -72,13 +71,20 @@ func Open(cfg *config.Config) (*Store, error) {
 	}
 
 	raw, err := os.ReadFile(s.path)
+	freshInstall := false
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("读取数据文件 %s: %w", s.path, err)
 		}
-		// 文件不存在：全新安装，使用空数据。
+		// 文件不存在：全新安装，允许创建默认管理员。
+		freshInstall = true
 	} else if err := json.Unmarshal(raw, &s.data); err != nil {
 		return nil, fmt.Errorf("解析数据文件 %s 失败（文件可能被手工改坏，可尝试恢复同目录的 .bak）: %w", s.path, err)
+	}
+	// 已存在的数据文件若没有任何管理员，绝不自动重建默认弱口令账号，
+	// 否则清空 admins（误编辑/篡改）即可让 admin/admin123 复活。
+	if !freshInstall && len(s.data.Admins) == 0 {
+		return nil, fmt.Errorf("数据文件 %s 中没有任何管理员，拒绝重建默认账号；请从同目录 .bak 恢复或手工添加管理员", s.path)
 	}
 
 	// 确保切片非 nil，落盘时输出 [] 而不是 null。
@@ -126,7 +132,7 @@ func Open(cfg *config.Config) (*Store, error) {
 		needSave = true
 	}
 
-	if len(s.data.Admins) == 0 {
+	if freshInstall {
 		if err := s.CreateAdmin(cfg.DefaultAdmin, cfg.DefaultPassword); err != nil {
 			return nil, fmt.Errorf("创建默认管理员: %w", err)
 		}
@@ -304,7 +310,7 @@ func (s *Store) CreateAdmin(username, password string) error {
 	}
 	return s.mutate(func() error {
 		for _, a := range s.data.Admins {
-			if a.Username == username {
+			if strings.EqualFold(a.Username, username) {
 				return ErrDuplicate
 			}
 		}
@@ -335,7 +341,7 @@ func (s *Store) ListAdmins() ([]model.Admin, error) {
 
 func (s *Store) findAdminByUsernameLocked(username string) (*adminRecord, int, bool) {
 	for i, a := range s.data.Admins {
-		if a.Username == username {
+		if strings.EqualFold(a.Username, username) {
 			return &s.data.Admins[i], i, true
 		}
 	}
@@ -483,6 +489,9 @@ func (s *Store) ChangePassword(id int64, oldPassword, newPassword string) error 
 
 // CreateDevice 创建一台设备。MAC 规范化后重复时返回 ErrDuplicate。
 func (s *Store) CreateDevice(d *model.Device) (int64, error) {
+	if !model.ValidMAC(d.MAC) {
+		return 0, ErrInvalidMAC
+	}
 	mac := model.NormalizeMAC(d.MAC)
 	now := time.Now().UTC()
 	var id int64
@@ -519,7 +528,7 @@ func (s *Store) CreateDevices(items []model.Device) ([]model.Device, error) {
 		}
 		for _, it := range items {
 			mac := model.NormalizeMAC(it.MAC)
-			if _, err := net.ParseMAC(mac); err != nil || existing[mac] {
+			if !model.ValidMAC(mac) || existing[mac] {
 				continue
 			}
 			it.ID = s.nextDeviceID()
@@ -572,6 +581,9 @@ func (s *Store) GetDevice(id int64) (*model.Device, error) {
 
 // UpdateDevice 更新设备信息（保留原创建时间），MAC 重复时返回 ErrDuplicate。
 func (s *Store) UpdateDevice(d *model.Device) error {
+	if !model.ValidMAC(d.MAC) {
+		return ErrInvalidMAC
+	}
 	mac := model.NormalizeMAC(d.MAC)
 	return s.mutate(func() error {
 		stored, ok := s.findDeviceByIDLocked(d.ID)

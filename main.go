@@ -36,8 +36,9 @@ func main() {
 	defer store.Close()
 
 	if store.DefaultAdminCreated() {
-		log.Printf("首次启动已创建默认管理员账号: %s / %s（请立即登录后修改密码）",
-			cfg.DefaultAdmin, cfg.DefaultPassword)
+		// 不在日志中打印明文密码，避免被日志采集系统长期留存。
+		log.Printf("首次启动已创建默认管理员账号: %s（初始密码为默认口令或 WOOL_DEFAULT_PASSWORD，请立即登录后修改）",
+			cfg.DefaultAdmin)
 	}
 
 	// JWT 密钥优先级：环境变量 WOOL_JWT_SECRET > 数据文件 server.jwt_secret

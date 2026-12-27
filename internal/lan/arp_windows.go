@@ -21,7 +21,7 @@ type arpEntry struct {
 func readARP() ([]arpEntry, error) {
 	out, err := exec.Command("arp", "-a").Output()
 	if err != nil {
-		return nil, fmt.Errorf("执行 arp -a 失败: %w", err)
+		return nil, fmt.Errorf("%w（执行 arp -a 失败）: %v", ErrARP, err)
 	}
 	re := regexp.MustCompile(
 		`^\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})(?:\s+\S+)?\s*$`)

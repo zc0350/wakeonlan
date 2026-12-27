@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -158,5 +159,46 @@ func TestSaveFailureRollsBackMemory(t *testing.T) {
 	devs, _ := s.ListDevices()
 	if len(devs) != 1 {
 		t.Fatalf("memory not rolled back: %d devices", len(devs))
+	}
+}
+
+func TestOpenRejectsEmptyAdminsInExistingFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "wol.json")
+	initial := []byte(`{"devices":[],"admins":[]}`)
+	if err := os.WriteFile(p, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{DBPath: p, DefaultAdmin: "admin", DefaultPassword: "admin123"}
+	if _, err := Open(cfg); err == nil {
+		t.Fatal("expected error when existing data file has no admins")
+	}
+	raw, _ := os.ReadFile(p)
+	if string(raw) != string(initial) {
+		t.Fatalf("data file was modified on rejected open: %s", raw)
+	}
+}
+
+func TestAdminUsernameCaseInsensitive(t *testing.T) {
+	s := newStore(t)
+	if err := s.CreateAdmin("Admin", "pass1234"); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("expected ErrDuplicate for case-variant username, got %v", err)
+	}
+	if _, err := s.Authenticate("ADMIN", "admin123"); err != nil {
+		t.Fatalf("case-insensitive authenticate failed: %v", err)
+	}
+}
+
+func TestStoreRejectsEUI64MAC(t *testing.T) {
+	s := newStore(t)
+	mac := "aa:bb:cc:dd:ee:ff:00:11"
+	if _, err := s.CreateDevice(&model.Device{Name: "PC", MAC: mac}); !errors.Is(err, ErrInvalidMAC) {
+		t.Fatalf("expected ErrInvalidMAC on create, got %v", err)
+	}
+	if err := s.UpdateDevice(&model.Device{ID: 1, Name: "PC", MAC: mac}); !errors.Is(err, ErrInvalidMAC) {
+		t.Fatalf("expected ErrInvalidMAC on update, got %v", err)
+	}
+	created, err := s.CreateDevices([]model.Device{{Name: "PC", MAC: mac}})
+	if err != nil || len(created) != 0 {
+		t.Fatalf("expected EUI-64 MAC skipped, got created=%d err=%v", len(created), err)
 	}
 }

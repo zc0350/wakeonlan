@@ -224,7 +224,6 @@ function showWakeResults(results) {
   html += '</div>';
   toast('批量唤醒完成：成功 ' + okCount + ' / 失败 ' + failCount, failCount ? 'err' : 'ok');
   // 在设备页顶部临时展示明细
-  const empty = $('#deviceEmpty');
   const detail = document.getElementById('wakeDetail');
   if (detail) detail.remove();
   const div = document.createElement('div');
@@ -317,6 +316,10 @@ async function addScanned() {
     };
   });
   if (!items.length) return;
+  if (items.length > 500) {
+    $('#scanErr').textContent = '单次最多添加 500 台设备，请减少勾选';
+    return;
+  }
   try {
     const data = await api('/api/devices/batch', { method: 'POST', body: JSON.stringify({ items }) });
     toast('已添加 ' + data.created + ' 台设备，跳过 ' + data.skipped + ' 台（已存在）', 'ok');
@@ -433,7 +436,11 @@ function bindMyPwdEvents() {
     }
   });
   $('#btnLogout').addEventListener('click', async () => {
-    await api('/api/logout', { method: 'POST' });
+    try {
+      await api('/api/logout', { method: 'POST' });
+    } catch (e) {
+      toast('退出请求失败：' + e.message, 'err');
+    }
     window.location.href = '/login';
   });
 }

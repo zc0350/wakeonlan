@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -27,7 +28,11 @@ func (h *Handler) scanLAN(w http.ResponseWriter, r *http.Request) {
 
 	hosts, err := lan.Scan(cidrs)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, lan.ErrARP) {
+			status = http.StatusInternalServerError
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 
@@ -80,7 +85,7 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 	items := make([]model.Device, 0, len(req.Items))
 	for _, it := range req.Items {
 		mac := model.NormalizeMAC(strings.TrimSpace(it.MAC))
-		if _, err := net.ParseMAC(mac); err != nil || mac == "" {
+		if !model.ValidMAC(mac) {
 			continue
 		}
 		broadcast := strings.TrimSpace(it.Broadcast)

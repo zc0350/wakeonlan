@@ -13,3 +13,6 @@ var ErrDuplicate = errors.New("duplicate entry")
 
 // ErrLastAdmin 表示尝试删除最后一个管理员。
 var ErrLastAdmin = errors.New("cannot delete the last admin")
+
+// ErrInvalidMAC 表示设备 MAC 不是合法的 6 字节以太网地址。
+var ErrInvalidMAC = errors.New("invalid MAC address")

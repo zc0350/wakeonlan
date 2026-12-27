@@ -130,11 +130,17 @@ func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "新密码长度需在 6~72 字节之间")
 		return
 	}
+	key := h.passwordKey(r, adminID(r))
+	if !h.passwordAttemptAllowed(key) {
+		writeError(w, http.StatusTooManyRequests, "原密码错误次数过多，请稍后再试")
+		return
+	}
 	if err := h.store.ChangePassword(adminID(r), req.OldPassword, req.NewPassword); err != nil {
 		if errors.Is(err, db.ErrAuthFailed) {
 			writeError(w, http.StatusBadRequest, "原密码错误")
 			return
 		}
+		h.clearLoginFails(key)
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "管理员不存在")
 			return
@@ -142,5 +148,6 @@ func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "修改密码失败")
 		return
 	}
+	h.clearLoginFails(key)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "密码已修改"})
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,12 +30,17 @@ const (
 const (
 	// maxBodyBytes 限制单个 JSON 请求体大小，防止超大请求耗尽内存。
 	maxBodyBytes = 1 << 20 // 1 MiB
-	// maxLoginFails / loginLockout 控制登录失败限速，缓解在线密码爆破。
+	// maxLoginFails / maxPwdFails / loginLockout 控制密码猜测失败限速。
 	maxLoginFails = 5
+	maxPwdFails   = 5
 	loginLockout  = 60 * time.Second
+	// maxIPLoginFails 限制单个 IP 在锁定期内的总失败次数，防止轮换用户名爆破。
+	maxIPLoginFails = 20
+	// maxFailBuckets 限制失败计数桶数量，避免无界内存增长。
+	maxFailBuckets = 2000
 )
 
-type loginFail struct {
+type failBucket struct {
 	count int
 	until time.Time
 }
@@ -45,7 +51,7 @@ type Handler struct {
 	secret     string
 	cfg        *config.Config
 	loginMu    sync.Mutex
-	loginFails map[string]*loginFail
+	loginFails map[string]*failBucket
 }
 
 // New 创建一个 Handler。JWT 密钥必须已由配置或数据文件确定，不使用兜底弱密钥。
@@ -57,7 +63,7 @@ func New(store *db.Store, cfg *config.Config) (*Handler, error) {
 		store:      store,
 		secret:     cfg.JWTSecret,
 		cfg:        cfg,
-		loginFails: make(map[string]*loginFail),
+		loginFails: make(map[string]*failBucket),
 	}, nil
 }
 
@@ -110,6 +116,7 @@ func (h *Handler) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
 				"img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
@@ -168,13 +175,23 @@ func username(r *http.Request) string {
 	return ""
 }
 
-func (h *Handler) tokenFromRequest(r *http.Request) string {
+// tokensFromRequest 返回请求中可能携带的令牌（Cookie 优先，其次 Bearer）。
+func (h *Handler) tokensFromRequest(r *http.Request) []string {
+	var tokens []string
 	if c, err := r.Cookie("token"); err == nil && c.Value != "" {
-		return c.Value
+		tokens = append(tokens, c.Value)
 	}
-	authz := r.Header.Get("Authorization")
-	if strings.HasPrefix(authz, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
+		if t := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer ")); t != "" {
+			tokens = append(tokens, t)
+		}
+	}
+	return tokens
+}
+
+func (h *Handler) tokenFromRequest(r *http.Request) string {
+	if tokens := h.tokensFromRequest(r); len(tokens) > 0 {
+		return tokens[0]
 	}
 	return ""
 }
@@ -212,61 +229,121 @@ func (h *Handler) servePage(fs embed.FS, path string) http.HandlerFunc {
 	}
 }
 
-// ---------- 登录限速 ----------
+// ---------- 登录与改密限速 ----------
 
-func (h *Handler) loginKey(r *http.Request, username string) string {
+func clientIP(r *http.Request) string {
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		ip = r.RemoteAddr
+		return r.RemoteAddr
 	}
-	return ip + "|" + username
+	return ip
 }
 
-func (h *Handler) loginAllowed(key string) bool {
-	now := time.Now()
-	h.loginMu.Lock()
-	defer h.loginMu.Unlock()
-	if e, ok := h.loginFails[key]; ok && now.Before(e.until) {
-		return false
-	}
-	return true
+func (h *Handler) loginKey(r *http.Request, username string) string {
+	return "login|" + clientIP(r) + "|" + username
 }
 
-func (h *Handler) recordLoginFail(key string) {
-	now := time.Now()
-	h.loginMu.Lock()
-	defer h.loginMu.Unlock()
-	// 惰性清理过期记录，控制内存占用。
-	if len(h.loginFails) > 1000 {
-		for k, e := range h.loginFails {
-			if !e.until.IsZero() && now.After(e.until) {
-				delete(h.loginFails, k)
-			}
-		}
-	}
-	if len(h.loginFails) > 2000 {
+func (h *Handler) loginIPKey(r *http.Request) string {
+	return "ip|" + clientIP(r)
+}
+
+func (h *Handler) passwordKey(r *http.Request, adminID int64) string {
+	return "pwd|" + clientIP(r) + "|" + strconv.FormatInt(adminID, 10)
+}
+
+func bucketLocked(b *failBucket, now time.Time) bool {
+	return b != nil && !b.until.IsZero() && now.Before(b.until)
+}
+
+// pruneFailsLocked 控制计数桶数量；优先清理过期桶，仍超限时淘汰非本次使用的桶，
+// 确保新的失败永远能被记录，限速不会因表满而失效。调用方必须持有 h.loginMu。
+func (h *Handler) pruneFailsLocked(now time.Time, keep ...string) {
+	if len(h.loginFails) < maxFailBuckets {
 		return
 	}
+	protected := make(map[string]bool, len(keep))
+	for _, k := range keep {
+		protected[k] = true
+	}
+	for k, e := range h.loginFails {
+		if !protected[k] && !e.until.IsZero() && now.After(e.until) {
+			delete(h.loginFails, k)
+		}
+	}
+	for len(h.loginFails) >= maxFailBuckets {
+		var victim string
+		for k := range h.loginFails {
+			if !protected[k] {
+				victim = k
+				break
+			}
+		}
+		if victim == "" {
+			return
+		}
+		delete(h.loginFails, victim)
+	}
+}
+
+// consumeFailLocked 在锁内原子检查并预留一次失败计数，消除检查与计数之间的竞态。
+// 达到阈值时进入 lockout；调用方必须持有 h.loginMu。
+func (h *Handler) consumeFailLocked(now time.Time, key string, maxFails int, lockout time.Duration) bool {
 	e := h.loginFails[key]
 	if e == nil {
-		e = &loginFail{}
+		e = &failBucket{}
 		h.loginFails[key] = e
-	} else if !e.until.IsZero() && now.After(e.until) {
+	} else if !e.until.IsZero() && !now.Before(e.until) {
 		// 锁定已过期，重新开始计数。
 		e.count = 0
 		e.until = time.Time{}
 	}
+	if bucketLocked(e, now) {
+		return false
+	}
 	e.count++
-	if e.count >= maxLoginFails {
-		e.until = now.Add(loginLockout)
+	if e.count >= maxFails {
+		e.until = now.Add(lockout)
 		e.count = 0
 	}
+	return true
 }
 
-func (h *Handler) clearLoginFails(key string) {
+// loginAttemptAllowed 原子校验「IP+用户名」与「IP 总次数」两个限速桶，并预留本次计数。
+// 密码校验成功后需用 clearLoginFails 回滚预留。
+func (h *Handler) loginAttemptAllowed(key, ipKey string) bool {
+	now := time.Now()
 	h.loginMu.Lock()
-	delete(h.loginFails, key)
-	h.loginMu.Unlock()
+	defer h.loginMu.Unlock()
+	h.pruneFailsLocked(now, key, ipKey)
+	if bucketLocked(h.loginFails[key], now) || bucketLocked(h.loginFails[ipKey], now) {
+		return false
+	}
+	h.consumeFailLocked(now, key, maxLoginFails, loginLockout)
+	h.consumeFailLocked(now, ipKey, maxIPLoginFails, loginLockout)
+	return true
+}
+
+// passwordAttemptAllowed 原子校验「修改自己密码」的失败次数，并预留本次计数。
+func (h *Handler) passwordAttemptAllowed(key string) bool {
+	now := time.Now()
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	h.pruneFailsLocked(now, key)
+	return h.consumeFailLocked(now, key, maxPwdFails, loginLockout)
+}
+
+// clearLoginFails 回滚成功校验所对应的预留计数（不会清除已进入锁定的桶）。
+func (h *Handler) clearLoginFails(keys ...string) {
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	for _, key := range keys {
+		if e := h.loginFails[key]; e != nil && e.until.IsZero() && e.count > 0 {
+			e.count--
+			if e.count == 0 {
+				delete(h.loginFails, key)
+			}
+		}
+	}
 }
 
 // ---------- 认证接口 ----------
@@ -287,21 +364,22 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := h.loginKey(r, req.Username)
-	if !h.loginAllowed(key) {
+	ipKey := h.loginIPKey(r)
+	if !h.loginAttemptAllowed(key, ipKey) {
 		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
 		return
 	}
 	admin, err := h.store.Authenticate(req.Username, req.Password)
 	if err != nil {
 		if errors.Is(err, db.ErrAuthFailed) || errors.Is(err, db.ErrNotFound) {
-			h.recordLoginFail(key)
 			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
+		h.clearLoginFails(key, ipKey)
 		writeError(w, http.StatusInternalServerError, "登录失败")
 		return
 	}
-	h.clearLoginFails(key)
+	h.clearLoginFails(key, ipKey)
 
 	version, ok := h.store.TokenVersion(admin.ID)
 	if !ok {
@@ -330,15 +408,16 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	// 递增令牌版本，使该管理员此前签发的所有 JWT 立即失效（含 Bearer 令牌）。
-	if c, err := r.Cookie("token"); err == nil && c.Value != "" {
-		if claims, err := auth.ParseToken(h.secret, c.Value); err == nil {
-			_ = h.store.BumpTokenVersion(claims.AdminID)
+	// 同时检查 Cookie 与 Bearer：无效 Cookie 不得掩盖有效 Bearer，
+	// 递增令牌版本使对应管理员此前签发的所有 JWT 立即失效。
+	bumped := make(map[int64]bool)
+	for _, token := range h.tokensFromRequest(r) {
+		claims, err := auth.ParseToken(h.secret, token)
+		if err != nil || bumped[claims.AdminID] {
+			continue
 		}
-	} else if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
-		if claims, err := auth.ParseToken(h.secret, strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))); err == nil {
-			_ = h.store.BumpTokenVersion(claims.AdminID)
-		}
+		bumped[claims.AdminID] = true
+		_ = h.store.BumpTokenVersion(claims.AdminID)
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",

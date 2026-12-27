@@ -37,8 +37,8 @@ func (r *deviceRequest) validate() error {
 	if r.Name == "" {
 		return errors.New("设备名称不能为空")
 	}
-	if _, err := net.ParseMAC(r.MAC); err != nil {
-		return errors.New("MAC 地址格式不正确")
+	if _, err := model.ParseMAC(r.MAC); err != nil {
+		return errors.New("MAC 地址格式不正确（需为 6 字节以太网地址）")
 	}
 	if r.Broadcast == "" {
 		r.Broadcast = wol.DefaultBroadcast
@@ -76,6 +76,10 @@ func (h *Handler) createDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := h.store.CreateDevice(d)
 	if err != nil {
+		if errors.Is(err, db.ErrInvalidMAC) {
+			writeError(w, http.StatusBadRequest, "MAC 地址格式不正确（需为 6 字节以太网地址）")
+			return
+		}
 		if errors.Is(err, db.ErrDuplicate) {
 			writeError(w, http.StatusConflict, "该 MAC 地址已存在")
 			return
@@ -110,6 +114,10 @@ func (h *Handler) updateDevice(w http.ResponseWriter, r *http.Request) {
 		Notes:     req.Notes,
 	}
 	if err := h.store.UpdateDevice(d); err != nil {
+		if errors.Is(err, db.ErrInvalidMAC) {
+			writeError(w, http.StatusBadRequest, "MAC 地址格式不正确（需为 6 字节以太网地址）")
+			return
+		}
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "设备不存在")
 			return

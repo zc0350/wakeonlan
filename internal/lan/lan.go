@@ -27,6 +27,9 @@ type Host struct {
 	Hostname string `json:"hostname,omitempty"`
 }
 
+// ErrARP 标识读取系统 ARP 表失败（服务端环境问题，非用户网段参数错误）。
+var ErrARP = errors.New("read system ARP table")
+
 // maxScanHosts 限制单次扫描的主机地址总数，防止误扫超大网段（如 0.0.0.0/0）。
 const maxScanHosts = 4096
 

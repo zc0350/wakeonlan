@@ -1,28 +1,40 @@
 package model
 
 import (
+	"fmt"
 	"net"
 	"strings"
 	"time"
 )
 
+// ParseMAC 解析并校验 6 字节以太网 MAC 地址；EUI-64 等非 6 字节地址会被拒绝，
+// 因为 Wake-on-LAN 魔术包只支持 6 字节 MAC。
+func ParseMAC(mac string) (net.HardwareAddr, error) {
+	parsed, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return nil, err
+	}
+	if len(parsed) != 6 {
+		return nil, fmt.Errorf("MAC must be 6 bytes, got %d", len(parsed))
+	}
+	return parsed, nil
+}
+
+// ValidMAC 判断是否为合法的 6 字节以太网 MAC 地址。
+func ValidMAC(mac string) bool {
+	_, err := ParseMAC(mac)
+	return err == nil
+}
+
 // NormalizeMAC 将 MAC 地址规范化为冒号分隔的大写形式（如 AA:BB:CC:DD:EE:FF）。
 // 解析失败时原样返回去空格的大写字符串。
 func NormalizeMAC(mac string) string {
 	mac = strings.TrimSpace(mac)
-	parsed, err := net.ParseMAC(mac)
+	parsed, err := ParseMAC(mac)
 	if err != nil {
 		return strings.ToUpper(mac)
 	}
 	return strings.ToUpper(parsed.String())
-}
-
-// EqualMAC 判断两个 MAC 地址是否为同一地址（忽略大小写与分隔符差异）。
-func EqualMAC(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	return NormalizeMAC(a) == NormalizeMAC(b)
 }
 
 // Device 表示局域网中被管理的设备。

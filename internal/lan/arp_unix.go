@@ -62,7 +62,7 @@ func readProcARP() ([]arpEntry, error) {
 func parseArpCommand() ([]arpEntry, error) {
 	out, err := exec.Command("arp", "-an").Output()
 	if err != nil {
-		return nil, fmt.Errorf("读取 ARP 表失败（/proc/net/arp 与 arp 命令均不可用）: %w", err)
+		return nil, fmt.Errorf("%w（/proc/net/arp 与 arp 命令均不可用）: %v", ErrARP, err)
 	}
 	re := regexp.MustCompile(`\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})`)
 	var entries []arpEntry

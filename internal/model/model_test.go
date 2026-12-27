@@ -16,11 +16,15 @@ func TestNormalizeMAC(t *testing.T) {
 	}
 }
 
-func TestEqualMAC(t *testing.T) {
-	if !EqualMAC("aa-bb-cc-dd-ee-ff", "AA:BB:CC:DD:EE:FF") {
-		t.Fatal("expected equal MACs")
+func TestValidMAC(t *testing.T) {
+	for _, mac := range []string{"aa-bb-cc-dd-ee-ff", "AA:BB:CC:DD:EE:FF", "aabb.ccdd.eeff"} {
+		if !ValidMAC(mac) {
+			t.Errorf("expected valid 6-byte MAC: %q", mac)
+		}
 	}
-	if EqualMAC("", "") || EqualMAC("AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:00") {
-		t.Fatal("expected unequal MACs")
+	for _, mac := range []string{"", "not-a-mac", "aa:bb:cc:dd:ee:ff:00:11", "aa:bb:cc:dd:ee:ff:00:11:22:33:44"} {
+		if ValidMAC(mac) {
+			t.Errorf("expected invalid MAC: %q", mac)
+		}
 	}
 }
