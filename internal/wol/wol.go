@@ -2,6 +2,7 @@
 package wol
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -74,6 +75,15 @@ func effectiveAttempts(o Options) int {
 // Wake 向指定广播地址发送目标 MAC 的唤醒魔术包。
 // 为保证可靠性，会按 opts 配置连续发送若干次。
 func Wake(macStr, broadcast string, opts Options) error {
+	return WakeContext(context.Background(), macStr, broadcast, opts)
+}
+
+// WakeContext 与 Wake 相同，但会在 ctx 取消/超时时中止剩余发包并返回 ctx.Err()。
+// UDP socket 的 SO_BROADCAST 由 Go 标准库 net 在创建 UDP socket 时默认开启。
+func WakeContext(ctx context.Context, macStr, broadcast string, opts Options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	mac, err := net.ParseMAC(strings.TrimSpace(macStr))
 	if err != nil {
 		return fmt.Errorf("invalid MAC address %q: %w", macStr, err)
@@ -92,45 +102,57 @@ func Wake(macStr, broadcast string, opts Options) error {
 		return fmt.Errorf("resolve broadcast address: %w", err)
 	}
 
-	// 使用 DialUDP 建立到广播地址的连接，并设置 SO_BROADCAST 以便发送到 255.255.255.255。
+	// 使用 DialUDP 建立到广播地址的连接；标准库已为 UDP socket 默认设置 SO_BROADCAST。
 	conn, err := net.DialUDP("udp4", nil, addr)
 	if err != nil {
 		return fmt.Errorf("dial broadcast: %w", err)
 	}
 	defer conn.Close()
 
-	// 通过底层 socket 选项 SO_BROADCAST 允许向广播地址（255.255.255.255 或子网广播）发包。
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return fmt.Errorf("获取底层套接字: %w", err)
-	}
-	var sockErr error
-	if err := raw.Control(func(fd uintptr) { sockErr = setBroadcast(fd) }); err != nil {
-		return fmt.Errorf("设置 SO_BROADCAST: %w", err)
-	}
-	if sockErr != nil {
-		return fmt.Errorf("设置 SO_BROADCAST: %w", sockErr)
-	}
-
 	attempts := effectiveAttempts(opts)
 	interval := opts.interval()
 	var lastErr error
 	for i := 0; i < attempts; i++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return fmt.Errorf("send magic packet: %w", lastErr)
+			}
+			return err
+		}
 		if _, err := conn.Write(packet); err != nil {
 			lastErr = err
-			time.Sleep(50 * time.Millisecond)
+			if err := sleepCtx(ctx, 50*time.Millisecond); err != nil {
+				return fmt.Errorf("send magic packet: %w", lastErr)
+			}
 			continue
 		}
 		lastErr = nil
 		// 最后一发之后无需再等待。
 		if i < attempts-1 {
-			time.Sleep(interval)
+			if err := sleepCtx(ctx, interval); err != nil {
+				return err
+			}
 		}
 	}
 	if lastErr != nil {
 		return fmt.Errorf("send magic packet: %w", lastErr)
 	}
 	return nil
+}
+
+// sleepCtx 等待 d，期间 ctx 被取消则立即返回 ctx.Err()。
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // buildMagicPacket 构造 6 字节 0xFF 前缀 + 16 次重复 MAC 的 102 字节魔术包。

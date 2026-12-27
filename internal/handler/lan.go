@@ -2,7 +2,6 @@ package handler
 
 import (
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 
@@ -38,10 +37,8 @@ func (h *Handler) scanLAN(w http.ResponseWriter, r *http.Request) {
 
 	// 标记已存在的设备（按规范化 MAC 比较）。
 	existing := map[string]bool{}
-	if devs, err := h.store.ListDevices(); err == nil {
-		for _, d := range devs {
-			existing[model.NormalizeMAC(d.MAC)] = true
-		}
+	for _, d := range h.store.ListDevices() {
+		existing[model.NormalizeMAC(d.MAC)] = true
 	}
 	type scanHost struct {
 		lan.Host
@@ -88,11 +85,9 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 		if !model.ValidMAC(mac) {
 			continue
 		}
-		broadcast := strings.TrimSpace(it.Broadcast)
-		if broadcast == "" {
-			broadcast = wol.DefaultBroadcast
-		} else if _, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(broadcast, "9")); err != nil {
-			broadcast = wol.DefaultBroadcast // 非法广播地址时回退默认值
+		broadcast := wol.DefaultBroadcast
+		if b, err := normalizeBroadcast(it.Broadcast); err == nil {
+			broadcast = b // 非法广播地址时回退默认值
 		}
 		name := strings.TrimSpace(it.Name)
 		if name == "" {

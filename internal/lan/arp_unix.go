@@ -11,12 +11,6 @@ import (
 	"strings"
 )
 
-// arpEntry 是 ARP 表中的一条记录。
-type arpEntry struct {
-	ip  string
-	mac string
-}
-
 // readARP 读取系统 ARP 表：优先读 /proc/net/arp（Linux），
 // 失败时回退到解析 arp -an 输出（其他 Unix）。
 func readARP() ([]arpEntry, error) {
@@ -27,34 +21,12 @@ func readARP() ([]arpEntry, error) {
 }
 
 // readProcARP 解析 Linux 的 /proc/net/arp。
-// 表项 Flags 为 0x2 表示完整（已解析到 MAC），0x0 表示未完成，需过滤。
 func readProcARP() ([]arpEntry, error) {
 	data, err := os.ReadFile("/proc/net/arp")
 	if err != nil {
 		return nil, err
 	}
-	var out []arpEntry
-	for i, line := range strings.Split(string(data), "\n") {
-		if i == 0 { // 首行为表头
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
-		}
-		ip, flags, mac := fields[0], fields[2], fields[3]
-		if flags != "0x2" {
-			continue
-		}
-		if net.ParseIP(ip) == nil {
-			continue
-		}
-		if _, err := net.ParseMAC(mac); err != nil {
-			continue
-		}
-		out = append(out, arpEntry{ip: ip, mac: mac})
-	}
-	return out, nil
+	return parseProcARP(data), nil
 }
 
 // parseArpCommand 解析 `arp -an` 输出（BSD/macOS 风格）：
@@ -69,6 +41,9 @@ func parseArpCommand() ([]arpEntry, error) {
 	for _, line := range strings.Split(string(out), "\n") {
 		m := re.FindStringSubmatch(line)
 		if m == nil {
+			continue
+		}
+		if net.ParseIP(m[1]) == nil {
 			continue
 		}
 		entries = append(entries, arpEntry{ip: m[1], mac: m[2]})

@@ -12,7 +12,12 @@
 set -euo pipefail
 
 APP_USER="wol"
-BIN_SRC="$(cd "$(dirname "$0")" && pwd)/wol-server"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# 优先使用 deploy/wol-server；否则回退到源码目录专用编译输出目录 build/ 下的 Linux 产物。
+BIN_SRC="$SCRIPT_DIR/wol-server"
+if [[ ! -f "$BIN_SRC" && -f "$SCRIPT_DIR/../build/wol-server-linux-amd64" ]]; then
+  BIN_SRC="$SCRIPT_DIR/../build/wol-server-linux-amd64"
+fi
 BIN_DST="/usr/local/bin/wol-server"
 DATA_DIR="/var/local/wol"
 SERVICE="wol-server"
@@ -23,7 +28,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 if [[ ! -f "$BIN_SRC" ]]; then
-  echo "未找到二进制 $BIN_SRC，请先在该目录放好 wol-server" >&2
+  echo "未找到二进制：请先编译 Linux 产物到 build/wol-server-linux-amd64（或放到 $SCRIPT_DIR/wol-server）" >&2
   exit 1
 fi
 

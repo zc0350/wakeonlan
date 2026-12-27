@@ -13,8 +13,8 @@
 - **远程唤醒**：单台唤醒，或多选批量唤醒，结果逐台回显
 - **局域网扫描**：一键扫描服务器所在网段，发现在线设备的 IP + MAC + 主机名，勾选后批量添加（自动跳过已存在设备），无需 root
 - **多管理员**：添加 / 删除管理员、重置他人密码（无需旧密码）、修改自己的密码（需验证旧密码）
-- **安全机制**：JWT 登录态（改密/退出登录即失效）、bcrypt 密码哈希、登录与改密失败限速（含单 IP 总次数限制）、Origin 校验与安全响应头、JWT 密钥首次启动自动生成并持久化、文件权限 0600
-- **灵活配置**：监听端口、JWT 密钥、唤醒发包次数/间隔均可写入 `wol.json`，环境变量可覆盖
+- **安全机制**：JWT 登录态（改密/退出登录即失效）、bcrypt 密码哈希、登录与改密失败限速（含单 IP 总次数限制，支持可信反向代理下的真实 IP 限速）、Origin 校验与安全响应头、JWT 密钥首次启动自动生成并持久化（自定义密钥至少 32 字节）、文件权限 0600
+- **灵活配置**：监听端口、JWT 密钥、唤醒发包次数/间隔、可信代理均可写入 `wol.json` 或环境变量覆盖
 - **自动防呆**：禁止删除自己、禁止删除最后一个管理员、MAC 地址自动规范化且唯一、非法配置启动时自愈、请求体/扫描范围/批量操作限流
 
 ## 快速开始
@@ -38,8 +38,11 @@ Windows 下载 `wol-server-windows-amd64.zip` 解压后运行 `wol-server-window
 ```bash
 git clone https://github.com/zc0350/wakeonlan.git
 cd wakeonlan
-go build -trimpath -ldflags="-s -w" -o wol-server .
+mkdir -p build
+go build -trimpath -ldflags="-s -w" -o build/wol-server .
 ```
+
+编译输出统一放在 `build/` 目录（已加入 `.gitignore`，不随仓库提交）。
 
 启动后浏览器访问 `http://<服务器IP>:25352/`。
 
@@ -77,7 +80,8 @@ go build -trimpath -ldflags="-s -w" -o wol-server .
 | 变量 | 说明 |
 |---|---|
 | `WOOL_LISTEN_ADDR` | 监听地址（覆盖 `server.listen`） |
-| `WOOL_JWT_SECRET` | JWT 密钥（覆盖 `server.jwt_secret`，此时不落盘） |
+| `WOOL_JWT_SECRET` | JWT 密钥（覆盖 `server.jwt_secret`，此时不落盘；至少 32 字节） |
+| `WOOL_TRUSTED_PROXIES` | 可信反向代理 IP 或 CIDR，逗号分隔（如 `127.0.0.1,10.0.0.0/8`）；仅来自这些地址的请求才解析 `X-Forwarded-For` 作为客户端 IP |
 | `WOOL_DATA_PATH` | 数据文件路径（默认 `wol.json`；兼容旧名 `WOOL_DB_PATH`） |
 | `WOOL_DEFAULT_ADMIN` / `WOOL_DEFAULT_PASSWORD` | 首次启动创建的默认管理员账号/密码 |
 
@@ -90,7 +94,12 @@ go build -trimpath -ldflags="-s -w" -o wol-server .
 ### 一键部署
 
 ```bash
-# 把 deploy/ 目录上传到服务器后
+# 先把 Linux 编译产物放到 deploy/wol-server，再上传 deploy/ 目录到服务器
+mkdir -p build
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-linux-amd64 .
+cp build/wol-server-linux-amd64 deploy/wol-server
+
+# 也可以直接使用已编译好的 build/wol-server-linux-amd64（install.sh 会自动回退查找）
 sudo bash deploy/install.sh
 sudo systemctl status wol-server
 ```
@@ -100,7 +109,7 @@ sudo systemctl status wol-server
 ### 手动部署
 
 ```bash
-sudo cp wol-server-linux-amd64 /usr/local/bin/wol-server
+sudo cp build/wol-server-linux-amd64 /usr/local/bin/wol-server
 sudo mkdir -p /var/local/wol && sudo chown wol:wol /var/local/wol
 sudo cp deploy/wol-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -116,7 +125,7 @@ sudo systemctl enable --now wol-server
 | **管理员管理** | 添加/删除管理员；「重置密码」直接设置他人新密码；不能删除自己或最后一个管理员 |
 | **修改密码** | 顶栏入口，需验证旧密码 |
 
-唤醒原理：向设备广播地址的 UDP 9 端口发送 102 字节标准魔术包（6×`0xFF` + 16×6 字节以太网 MAC），默认连发 3 次、间隔 100ms（可在 `wol.json` 调整）；单次发包总时长上限 30s，避免极端配置拖慢请求。
+唤醒原理：向设备广播地址的 UDP 9 端口发送 102 字节标准魔术包（6×`0xFF` + 16×6 字节以太网 MAC），默认连发 3 次、间隔 100ms（可在 `wol.json` 调整）；单台发包总时长上限 30s，批量唤醒整体上限 50s（超时后剩余设备在结果中标记超时），避免极端配置拖垮请求。
 
 ### 设备唤醒不了？
 
@@ -131,7 +140,8 @@ sudo systemctl enable --now wol-server
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/login` | 登录，返回 JWT |
+| POST | `/api/login` | 登录，返回 JWT 并写入 HttpOnly Cookie |
+| POST | `/api/logout` | 退出登录（使当前管理员的全部登录令牌失效） |
 | GET | `/api/me` | 当前登录者信息 |
 | GET/POST | `/api/devices` | 设备列表 / 新建设备 |
 | PUT/DELETE | `/api/devices/{id}` | 更新 / 删除设备 |
@@ -149,14 +159,22 @@ sudo systemctl enable --now wol-server
 本地构建：
 
 ```bash
-go build -o wol-server .                                  # 当前平台
-GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o wol-server .   # 交叉编译 Linux
+mkdir -p build
+
+# 当前平台
+go build -trimpath -ldflags="-s -w" -o build/wol-server .
+
+# 交叉编译 Linux（与发版流水线一致的产物命名）
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-linux-amd64 .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o build/wol-server-windows-amd64.exe .
 ```
+
+`build/` 是本地编译输出的专用目录（已 gitignore，仅保留 `.gitkeep`）。
 
 本项目已配置 GitHub Actions：
 
-- **CI**（`.github/workflows/ci.yml`）：每次推送/PR 自动 `go vet` + `go test -race` + `go build`；
-- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签自动交叉编译三个平台（linux/amd64、linux/arm64、windows/amd64），打包并生成 SHA256 校验和，自动发布到 Releases。发版只需：
+- **CI**（`.github/workflows/ci.yml`）：每次推送/PR 自动 `go vet` + `go test -race` + `go build`（Linux 与 Windows 交叉检查）；
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签自动先跑检查，再交叉编译三个平台（linux/amd64、linux/arm64、windows/amd64）到 `build/`，打包并生成 SHA256 校验和，自动发布到 Releases。发版只需：
 
 ```bash
 git tag vX.Y.Z && git push origin vX.Y.Z
@@ -167,6 +185,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 - 首次登录后**立即修改默认密码**；
 - 通过环境变量 `WOOL_JWT_SECRET` 提供密钥时不会落盘；使用自动生成的密钥则无需管理；
 - 服务仅提供 HTTP，公网环境请置于反向代理（Nginx/Caddy）之后并启用 HTTPS（检测到 TLS 时登录 Cookie 自动带 `Secure`；经反代访问时建议传递 `X-Forwarded-Proto: https`）；
+- 反代部署必须保留原始 Host（Nginx：`proxy_set_header Host $host;`），否则写操作会被 Origin 校验拒绝；同时配置 `WOOL_TRUSTED_PROXIES`（如 `127.0.0.1`）让限速按真实客户端 IP 计数，未配置时所有请求会被视为同一 IP 共享登录失败限额；
 - 建议用防火墙限制管理后台的访问来源（如仅内网/VPN 可达）；
 - **单实例运行**：数据为单个 JSON 文件，请勿对同一数据文件同时启动多个进程；
 - 所有管理员权限同级，均可重置其他管理员密码（重置他人与自改密码均会使目标账号的登录态失效）。
@@ -193,6 +212,7 @@ wakeonlan/
 │   ├── auth/                # JWT 签发与校验
 │   └── handler/             # HTTP API 与页面路由
 ├── web/                     # 内嵌前端（原生 JS 单页应用）
+├── build/                   # 本地编译输出专用目录（gitignore，不提交二进制）
 └── deploy/                  # Linux 部署文件（systemd 服务 + 安装脚本）
 ```
 

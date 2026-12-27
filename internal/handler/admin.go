@@ -17,11 +17,7 @@ type createAdminRequest struct {
 }
 
 func (h *Handler) listAdmins(w http.ResponseWriter, r *http.Request) {
-	admins, err := h.store.ListAdmins()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取管理员列表失败")
-		return
-	}
+	admins := h.store.ListAdmins()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"admins": admins})
 }
 
@@ -34,6 +30,10 @@ func (h *Handler) createAdmin(w http.ResponseWriter, r *http.Request) {
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" {
 		writeError(w, http.StatusBadRequest, "用户名不能为空")
+		return
+	}
+	if len(req.Username) > maxUsernameBytes {
+		writeError(w, http.StatusBadRequest, "用户名长度不能超过 64 字节")
 		return
 	}
 	if len(req.Password) < 6 || len(req.Password) > maxPasswordBytes {

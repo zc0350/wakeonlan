@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"wol/internal/config"
 	"wol/internal/db"
@@ -268,5 +270,149 @@ func TestCacheControlNoStore(t *testing.T) {
 	rec := doRequest(t, mux, http.MethodGet, "/login", "", "", "")
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestInvalidCookieDoesNotShadowBearer(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.AddCookie(&http.Cookie{Name: "token", Value: "stale-invalid-token"})
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid bearer shadowed by invalid cookie: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStaleTokenLogoutDoesNotInvalidateNewSession(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok1 := loginToken(t, mux, "admin", "admin123")
+	if rec := doRequest(t, mux, http.MethodPost, "/api/logout", "", tok1, ""); rec.Code != http.StatusOK {
+		t.Fatalf("logout tok1 status %d", rec.Code)
+	}
+	tok2 := loginToken(t, mux, "admin", "admin123")
+	// 已失效的旧令牌再次调用 logout 不得递增版本、踢掉新会话。
+	if rec := doRequest(t, mux, http.MethodPost, "/api/logout", "", tok1, ""); rec.Code != http.StatusOK {
+		t.Fatalf("logout stale token status %d", rec.Code)
+	}
+	if rec := doRequest(t, mux, http.MethodGet, "/api/me", "", tok2, ""); rec.Code != http.StatusOK {
+		t.Fatalf("new session invalidated by stale token logout: status=%d", rec.Code)
+	}
+}
+
+func TestDeviceBroadcastMustBeIPv4Literal(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	rec := doRequest(t, mux, http.MethodPost, "/api/devices",
+		`{"name":"PC","mac":"aa:bb:cc:dd:ee:ff","broadcast":"example.com"}`, tok, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("hostname broadcast status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	rec = doRequest(t, mux, http.MethodPost, "/api/devices",
+		`{"name":"PC","mac":"aa:bb:cc:dd:ee:ff","broadcast":"192.168.1.255"}`, tok, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("ipv4 broadcast status %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	var dev struct {
+		Broadcast string `json:"broadcast"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &dev)
+	if dev.Broadcast != "192.168.1.255" {
+		t.Fatalf("broadcast = %q, want 192.168.1.255", dev.Broadcast)
+	}
+}
+
+func TestJSONTrailingDataRejected(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	rec := doRequest(t, mux, http.MethodPost, "/api/login",
+		`{"username":"admin","password":"admin123"} {"extra":1}`, "", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestShortJWTSecretRejected(t *testing.T) {
+	cfg := &config.Config{
+		DBPath:       filepath.Join(t.TempDir(), "wol.json"),
+		DefaultAdmin: "admin",
+		JWTSecret:    "too-short",
+	}
+	store, err := db.Open(&config.Config{DBPath: cfg.DBPath, DefaultAdmin: "admin", DefaultPassword: "admin123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(store, cfg); err == nil {
+		t.Fatal("expected short JWT secret to be rejected")
+	}
+}
+
+func TestAdminUsernameLengthLimit(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	tok := loginToken(t, mux, "admin", "admin123")
+	body := `{"username":"` + strings.Repeat("a", maxUsernameBytes+1) + `","password":"pass1234"}`
+	rec := doRequest(t, mux, http.MethodPost, "/api/admins", body, tok, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("long username status %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLoginRejectsOverlongPassword(t *testing.T) {
+	_, mux, _ := newTestHandler(t)
+	rec := doRequest(t, mux, http.MethodPost, "/api/login",
+		`{"username":"admin","password":"`+strings.Repeat("p", 100)+`"}`, "", "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("overlong password status %d, want 401", rec.Code)
+	}
+}
+
+func TestTrustedProxyClientIPAndIPv6Aggregation(t *testing.T) {
+	h, _, _ := newTestHandler(t)
+	// 未配置可信代理时忽略 X-Forwarded-For。
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "203.0.113.10:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1")
+	if got := h.clientIP(req); got != "203.0.113.10" {
+		t.Fatalf("untrusted XFF accepted: %s", got)
+	}
+	// 直连为可信代理时，从右向左取首个非可信地址。
+	h.trustedProxies = []netip.Prefix{netip.MustParsePrefix("10.0.0.1/32")}
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.RemoteAddr = "10.0.0.1:999"
+	req2.Header.Set("X-Forwarded-For", "1.2.3.4, 203.0.113.9")
+	if got := h.clientIP(req2); got != "203.0.113.9" {
+		t.Fatalf("trusted proxy clientIP = %s, want 203.0.113.9", got)
+	}
+	// IPv6 按 /64 聚合限速键。
+	mk := func(remote string) string {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = "[" + remote + "]:1234"
+		return h.rateLimitIP(r)
+	}
+	if a, b := mk("2001:db8:1:2::1"), mk("2001:db8:1:2::abcd"); a != b {
+		t.Fatalf("IPv6 /64 not aggregated: %s vs %s", a, b)
+	}
+	if a, b := mk("2001:db8:1:2::1"), mk("2001:db8:1:3::1"); a == b {
+		t.Fatalf("different IPv6 /64 prefixes aggregated: %s", a)
+	}
+}
+
+func TestStaticDirectoryListingDisabled(t *testing.T) {
+	h, _, _ := newTestHandler(t)
+	fsys := fstest.MapFS{
+		"web/templates/index.html": &fstest.MapFile{Data: []byte("<html></html>")},
+		"web/templates/login.html": &fstest.MapFile{Data: []byte("<html></html>")},
+		"web/static/a.txt":         &fstest.MapFile{Data: []byte("ok")},
+	}
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, fsys)
+	rec := doRequest(t, mux, http.MethodGet, "/static/", "", "", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("/static/ status %d, want 404", rec.Code)
+	}
+	rec = doRequest(t, mux, http.MethodGet, "/static/a.txt", "", "", "")
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("/static/a.txt status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

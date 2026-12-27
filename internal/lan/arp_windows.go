@@ -9,12 +9,6 @@ import (
 	"strings"
 )
 
-// arpEntry 是 ARP 表中的一条记录。
-type arpEntry struct {
-	ip  string
-	mac string
-}
-
 // readARP 通过解析 `arp -a` 输出读取 Windows ARP 表。
 // 数据行格式：192.168.1.1          aa-bb-cc-dd-ee-ff     动态
 // 中文系统的类型列为 GBK 编码可能乱码，但 IP/MAC 为 ASCII 不受影响。

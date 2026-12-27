@@ -1,5 +1,5 @@
-# 发版工作流：推送 v* 标签时自动交叉编译多平台二进制，
-# 打包后创建 GitHub Release 并附 SHA256 校验和。
+# 发版流水线：推送 v* 标签时先跑检查，再交叉编译多平台二进制到 build/ 目录，
+# 打包后生成 SHA256 校验和并自动发布 GitHub Release。
 name: release
 
 on:
@@ -11,9 +11,26 @@ permissions:
   contents: write # 创建 Release 需要
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
   build:
+    needs: check
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - goos: linux
@@ -42,22 +59,23 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           NAME=wol-server-${{ matrix.goos }}-${{ matrix.goarch }}
-          go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o "${NAME}${{ matrix.ext }}" .
+          mkdir -p build
+          go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o "build/${NAME}${{ matrix.ext }}" .
 
       - name: Package
         shell: bash
         run: |
           NAME=wol-server-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            zip "${NAME}.zip" "${NAME}${{ matrix.ext }}"
+            (cd build && zip "${NAME}.zip" "${NAME}${{ matrix.ext }}")
           else
-            tar czf "${NAME}.tar.gz" "${NAME}${{ matrix.ext }}"
+            tar -C build -czf "build/${NAME}.tar.gz" "${NAME}${{ matrix.ext }}"
           fi
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: wol-server-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+          path: build/wol-server-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
           if-no-files-found: error
 
   release:
@@ -67,15 +85,15 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
-          path: dist
+          path: build
 
       - name: Generate checksums
         run: |
-          cd dist
+          cd build
           sha256sum wol-server-* > SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/*
+            build/*
           generate_release_notes: true

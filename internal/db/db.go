@@ -181,6 +181,9 @@ func (s *Store) WakeConfig() (attempts int, intervalMS int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.data.Server == nil {
+		return wol.DefaultAttempts, int(wol.DefaultInterval / time.Millisecond)
+	}
 	attempts = s.data.Server.WakeAttempts
 	if attempts <= 0 {
 		attempts = wol.DefaultAttempts
@@ -200,9 +203,6 @@ func generateSecret() (string, error) {
 	}
 	return hex.EncodeToString(buf), nil
 }
-
-// Close 对 JSON 存储无需处理（写操作均已即时落盘）。
-func (s *Store) Close() error { return nil }
 
 // mutate 在锁内执行 fn 并原子落盘；落盘失败时从快照恢复内存数据。
 // fn 必须只修改 s.data，不得自行调用 save。
@@ -328,7 +328,7 @@ func (s *Store) CreateAdmin(username, password string) error {
 }
 
 // ListAdmins 返回所有管理员（不含密码）。
-func (s *Store) ListAdmins() ([]model.Admin, error) {
+func (s *Store) ListAdmins() []model.Admin {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -336,7 +336,7 @@ func (s *Store) ListAdmins() ([]model.Admin, error) {
 	for _, a := range s.data.Admins {
 		out = append(out, a.Admin)
 	}
-	return out, nil
+	return out
 }
 
 func (s *Store) findAdminByUsernameLocked(username string) (*adminRecord, int, bool) {
@@ -360,9 +360,10 @@ func (s *Store) findAdminByIDLocked(id int64) (*adminRecord, int, bool) {
 // DummyHash 是供登录防用户名枚举使用的固定 bcrypt 哈希（对应随机密码，不可用于登录）。
 var DummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
-// Authenticate 校验用户名/密码，成功返回管理员信息。
+// Authenticate 校验用户名/密码，成功返回管理员信息及其当前令牌版本。
 // 用户名不存在时同样执行一次 bcrypt 对比，避免响应时间差暴露用户名是否存在。
-func (s *Store) Authenticate(username, password string) (*model.Admin, error) {
+// 校验密码后二次加锁会确认密码哈希未在校验窗口内被并发修改，避免旧密码在改密瞬间登录成功。
+func (s *Store) Authenticate(username, password string) (*model.Admin, int64, error) {
 	s.mu.Lock()
 	r, _, ok := s.findAdminByUsernameLocked(username)
 	var hash string
@@ -374,30 +375,19 @@ func (s *Store) Authenticate(username, password string) (*model.Admin, error) {
 	s.mu.Unlock()
 
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
-		return nil, ErrAuthFailed
+		return nil, 0, ErrAuthFailed
 	}
 	if !ok {
-		return nil, ErrAuthFailed
+		return nil, 0, ErrAuthFailed
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, _, ok = s.findAdminByUsernameLocked(username)
-	if !ok {
-		return nil, ErrAuthFailed
+	if !ok || r.PasswordHash != hash {
+		return nil, 0, ErrAuthFailed
 	}
 	admin := r.Admin
-	return &admin, nil
-}
-
-// TokenVersion 返回管理员当前的令牌版本；管理员不存在时返回 false。
-func (s *Store) TokenVersion(id int64) (int64, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, _, ok := s.findAdminByIDLocked(id)
-	if !ok {
-		return 0, false
-	}
-	return r.TokenVersion, true
+	return &admin, r.TokenVersion, nil
 }
 
 // VerifyAdminToken 校验管理员仍存在且令牌版本匹配（用于每次请求鉴权）。
@@ -479,6 +469,10 @@ func (s *Store) ChangePassword(id int64, oldPassword, newPassword string) error 
 		if !ok {
 			return ErrNotFound
 		}
+		if r.PasswordHash != hash {
+			// 校验窗口内密码已被并发修改/重置，拒绝用旧密码覆盖。
+			return ErrAuthFailed
+		}
 		r.PasswordHash = string(newHash)
 		r.TokenVersion++
 		return nil
@@ -545,7 +539,7 @@ func (s *Store) CreateDevices(items []model.Device) ([]model.Device, error) {
 }
 
 // ListDevices 返回全部设备，按名称排序（不区分大小写）。
-func (s *Store) ListDevices() ([]model.Device, error) {
+func (s *Store) ListDevices() []model.Device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -554,7 +548,7 @@ func (s *Store) ListDevices() ([]model.Device, error) {
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
-	return out, nil
+	return out
 }
 
 func (s *Store) findDeviceByIDLocked(id int64) (*model.Device, bool) {
@@ -567,16 +561,16 @@ func (s *Store) findDeviceByIDLocked(id int64) (*model.Device, bool) {
 }
 
 // GetDevice 按 ID 获取设备。
-func (s *Store) GetDevice(id int64) (*model.Device, error) {
+func (s *Store) GetDevice(id int64) (*model.Device, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	d, ok := s.findDeviceByIDLocked(id)
 	if !ok {
-		return nil, ErrNotFound
+		return nil, false
 	}
 	out := *d
-	return &out, nil
+	return &out, true
 }
 
 // UpdateDevice 更新设备信息（保留原创建时间），MAC 重复时返回 ErrDuplicate。
@@ -630,7 +624,7 @@ func (s *Store) findDeviceIndexLocked(id int64) int {
 }
 
 // GetDevicesByIDs 批量获取设备，按传入 ID 的顺序返回，忽略不存在的 ID。
-func (s *Store) GetDevicesByIDs(ids []int64) ([]model.Device, error) {
+func (s *Store) GetDevicesByIDs(ids []int64) []model.Device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -640,5 +634,5 @@ func (s *Store) GetDevicesByIDs(ids []int64) ([]model.Device, error) {
 			out = append(out, *d)
 		}
 	}
-	return out, nil
+	return out
 }

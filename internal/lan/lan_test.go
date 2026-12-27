@@ -1,9 +1,11 @@
 package lan
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"testing"
+	"time"
 )
 
 func TestHostCount(t *testing.T) {
@@ -59,5 +61,60 @@ func TestIsBroadcastOrMulticastMAC(t *testing.T) {
 	}
 	if isBroadcastOrMulticastMAC("AA:BB:CC:DD:EE:FF") {
 		t.Fatal("unicast MAC rejected")
+	}
+}
+
+func TestParseProcARPFlags(t *testing.T) {
+	data := []byte("IP address       HW type     Flags       HW address            Mask     Device\n" +
+		"192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:01     *        eth0\n" +
+		"192.168.1.2      0x1         0x6         aa:bb:cc:dd:ee:02     *        eth0\n" +
+		"192.168.1.3      0x1         0x0         00:00:00:00:00:00     *        eth0\n" +
+		"192.168.1.4      0x1         0x2         not-a-mac             *        eth0\n")
+	entries := parseProcARP(data)
+	if len(entries) != 2 {
+		t.Fatalf("parsed %d entries, want 2: %+v", len(entries), entries)
+	}
+	if entries[0].ip != "192.168.1.1" || entries[1].ip != "192.168.1.2" {
+		t.Fatalf("unexpected entries: %+v", entries)
+	}
+}
+
+func TestResolveHostnamesTimeoutDoesNotTouchHosts(t *testing.T) {
+	oldLookup, oldStage := lookupAddr, hostnameStageTimeout
+	defer func() {
+		lookupAddr, hostnameStageTimeout = oldLookup, oldStage
+	}()
+	gate := make(chan struct{})
+	lookupAddr = func(ctx context.Context, ip string) ([]string, error) {
+		<-gate // 模拟系统解析器无视 ctx 长时间不返回
+		return []string{"late-host."}, nil
+	}
+	hostnameStageTimeout = 30 * time.Millisecond
+	hosts := []Host{{IP: "192.168.1.10"}}
+	start := time.Now()
+	resolveHostnames(hosts)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("resolveHostnames blocked too long: %v", elapsed)
+	}
+	if hosts[0].Hostname != "" {
+		t.Fatalf("timed-out hostname leaked into result: %q", hosts[0].Hostname)
+	}
+	close(gate)
+	time.Sleep(20 * time.Millisecond)
+}
+
+func TestResolveHostnamesSuccess(t *testing.T) {
+	oldLookup := lookupAddr
+	defer func() { lookupAddr = oldLookup }()
+	lookupAddr = func(ctx context.Context, ip string) ([]string, error) {
+		if ip == "192.168.1.10" {
+			return []string{"my-pc.lan."}, nil
+		}
+		return nil, fmt.Errorf("not found")
+	}
+	hosts := []Host{{IP: "192.168.1.10"}, {IP: "192.168.1.11"}}
+	resolveHostnames(hosts)
+	if hosts[0].Hostname != "my-pc.lan" || hosts[1].Hostname != "" {
+		t.Fatalf("unexpected hostnames: %+v", hosts)
 	}
 }

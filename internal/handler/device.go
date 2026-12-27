@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -19,6 +20,9 @@ const (
 	maxWakeIDs = 100
 	// maxConcurrentWakes 限制并发唤醒发包数，避免大量 goroutine/socket 堆积。
 	maxConcurrentWakes = 8
+	// wakeBatchTimeout 是批量唤醒的总时长上限，需小于 HTTP WriteTimeout（60s），
+	// 超时后中止剩余发包并在结果中标记失败，避免客户端超时而服务端继续阻塞。
+	wakeBatchTimeout = 50 * time.Second
 )
 
 // deviceRequest 是创建设备/更新设备时的请求体。
@@ -29,32 +33,40 @@ type deviceRequest struct {
 	Notes     string `json:"notes"`
 }
 
+// normalizeBroadcast 校验并规范化广播地址：仅接受 IPv4 字面量，空值回退默认广播地址。
+// 不接受域名，避免创建/校验设备时触发服务端 DNS 解析，也避免唤醒指向任意外部主机。
+func normalizeBroadcast(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return wol.DefaultBroadcast, nil
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil {
+		return "", errors.New("广播地址格式不正确（需为 IPv4 地址）")
+	}
+	return ip.To4().String(), nil
+}
+
 // validate 校验设备字段，返回规范化后的数据或错误。
 func (r *deviceRequest) validate() error {
 	r.Name = strings.TrimSpace(r.Name)
 	r.MAC = model.NormalizeMAC(strings.TrimSpace(r.MAC))
-	r.Broadcast = strings.TrimSpace(r.Broadcast)
 	if r.Name == "" {
 		return errors.New("设备名称不能为空")
 	}
 	if _, err := model.ParseMAC(r.MAC); err != nil {
 		return errors.New("MAC 地址格式不正确（需为 6 字节以太网地址）")
 	}
-	if r.Broadcast == "" {
-		r.Broadcast = wol.DefaultBroadcast
+	broadcast, err := normalizeBroadcast(r.Broadcast)
+	if err != nil {
+		return err
 	}
-	if _, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(r.Broadcast, "9")); err != nil {
-		return errors.New("广播地址格式不正确")
-	}
+	r.Broadcast = broadcast
 	return nil
 }
 
 func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request) {
-	devices, err := h.store.ListDevices()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取设备列表失败")
-		return
-	}
+	devices := h.store.ListDevices()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"devices": devices})
 }
 
@@ -157,24 +169,32 @@ type wakeResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+// wakeErrorText 把唤醒错误转成对用户友好的文案。
+func wakeErrorText(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "唤醒超时，已中止剩余发包"
+	case errors.Is(err, context.Canceled):
+		return "请求已取消，已中止剩余发包"
+	default:
+		return err.Error()
+	}
+}
+
 func (h *Handler) wakeDevice(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无效的设备 ID")
 		return
 	}
-	d, err := h.store.GetDevice(id)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "设备不存在")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "读取设备失败")
+	d, ok := h.store.GetDevice(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "设备不存在")
 		return
 	}
 	res := wakeResult{ID: d.ID, Name: d.Name, MAC: d.MAC}
-	if err := wol.Wake(d.MAC, d.Broadcast, h.wakeOptions()); err != nil {
-		res.Error = err.Error()
+	if err := wol.WakeContext(r.Context(), d.MAC, d.Broadcast, h.wakeOptions()); err != nil {
+		res.Error = wakeErrorText(err)
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -206,24 +226,28 @@ func (h *Handler) wakeDevices(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, id)
 		}
 	}
-	devices, err := h.store.GetDevicesByIDs(ids)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取设备失败")
-		return
-	}
+	devices := h.store.GetDevicesByIDs(ids)
 	results := make([]wakeResult, len(devices))
 	opts := h.wakeOptions()
+	ctx, cancel := context.WithTimeout(r.Context(), wakeBatchTimeout)
+	defer cancel()
 	sem := make(chan struct{}, maxConcurrentWakes)
 	var wg sync.WaitGroup
 	for i, d := range devices {
 		wg.Add(1)
 		go func(i int, d model.Device) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 			res := wakeResult{ID: d.ID, Name: d.Name, MAC: d.MAC}
-			if err := wol.Wake(d.MAC, d.Broadcast, opts); err != nil {
-				res.Error = err.Error()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				res.Error = wakeErrorText(ctx.Err())
+				results[i] = res
+				return
+			}
+			if err := wol.WakeContext(ctx, d.MAC, d.Broadcast, opts); err != nil {
+				res.Error = wakeErrorText(err)
 			}
 			results[i] = res
 		}(i, d)

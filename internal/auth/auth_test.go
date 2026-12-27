@@ -55,3 +55,22 @@ func TestParseTokenRejectsWrongIssuerAndMethod(t *testing.T) {
 		t.Fatal("expected method rejection")
 	}
 }
+
+func TestParseTokenRequiresExpiration(t *testing.T) {
+	secret := "test-secret"
+	now := time.Now()
+	noExp := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+		AdminID: 1, TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:   issuer,
+			IssuedAt: jwt.NewNumericDate(now),
+		},
+	})
+	s, err := noExp.SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseToken(secret, s); err == nil {
+		t.Fatal("expected token without exp to be rejected")
+	}
+}

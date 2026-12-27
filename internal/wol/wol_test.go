@@ -1,6 +1,8 @@
 package wol
 
 import (
+	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -64,5 +66,27 @@ func TestEffectiveAttemptsDurationBudget(t *testing.T) {
 	}
 	if got := (Options{Attempts: 20, Interval: 5 * time.Second}); time.Duration(effectiveAttempts(got)-1)*got.interval() > MaxWakeDuration {
 		t.Fatal("duration budget exceeded")
+	}
+}
+
+func TestWakeContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := WakeContext(ctx, "aa:bb:cc:dd:ee:ff", "", Options{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WakeContext with cancelled ctx err = %v, want context.Canceled", err)
+	}
+}
+
+func TestWakeContextDeadlineInterruptsSleep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := WakeContext(ctx, "aa:bb:cc:dd:ee:ff", "127.0.0.1", Options{Attempts: 5, Interval: 100 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WakeContext err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("WakeContext did not abort promptly: %v", elapsed)
 	}
 }

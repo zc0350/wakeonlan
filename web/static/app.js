@@ -82,6 +82,7 @@ async function loadDevices() {
   }
   const body = $('#deviceBody');
   body.innerHTML = '';
+  $('#checkAll').checked = false;
   const devices = data.devices || [];
   $('#devCount').textContent = '共 ' + devices.length + ' 台设备';
   $('#deviceEmpty').style.display = devices.length ? 'none' : 'block';
@@ -247,27 +248,35 @@ function bindScanEvents() {
   $('#btnAddScanned').addEventListener('click', addScanned);
 }
 
+let scanSeq = 0;
+
 async function openScanModal() {
   $('#scanCidr').value = '';
   $('#scanBody').innerHTML = '';
   $('#scanEmpty').style.display = 'none';
   $('#scanErr').textContent = '';
   $('#scanStatus').textContent = '';
+  $('#scanCheckAll').checked = false;
   $('#btnAddScanned').disabled = true;
   openModal('scanModal');
   await runScan(); // 打开弹窗即自动扫描
 }
 
 async function runScan() {
+  const seq = ++scanSeq;
+  const scanBtn = $('#btnDoScan');
+  scanBtn.disabled = true;
   const cidr = $('#scanCidr').value.trim();
   $('#scanStatus').textContent = '正在扫描（约需 1-3 秒）…';
   $('#scanErr').textContent = '';
   $('#scanBody').innerHTML = '';
   $('#scanEmpty').style.display = 'none';
+  $('#scanCheckAll').checked = false;
   $('#btnAddScanned').disabled = true;
   try {
     const q = cidr ? ('?cidr=' + encodeURIComponent(cidr)) : '';
     const data = await api('/api/lan/scan' + q);
+    if (seq !== scanSeq) return; // 已有更新的扫描请求，丢弃过期结果
     const hosts = data.hosts || [];
     $('#scanStatus').textContent =
       '扫描完成：发现 ' + hosts.length + ' 台设备（网段 ' + (data.cidrs || []).join('、') + '）';
@@ -291,8 +300,11 @@ async function runScan() {
     });
     updateScanCount();
   } catch (e) {
+    if (seq !== scanSeq) return;
     $('#scanStatus').textContent = '';
     $('#scanErr').textContent = e.message;
+  } finally {
+    if (seq === scanSeq) scanBtn.disabled = false;
   }
 }
 

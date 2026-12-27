@@ -33,7 +33,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化数据文件失败: %v", err)
 	}
-	defer store.Close()
 
 	if store.DefaultAdminCreated() {
 		// 不在日志中打印明文密码，避免被日志采集系统长期留存。
@@ -93,17 +92,27 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	errCh := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		errCh <- srv.ListenAndServe()
 	}()
 
 	log.Printf("Wake-on-LAN 管理后台已启动，监听 %s", listen)
 	log.Printf("打开浏览器访问: %s", browseURL(listen))
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("服务启动失败: %v", err)
+
+	select {
+	case <-ctx.Done():
+		// 在主协程同步等待 Shutdown 排空在途请求，确保优雅关闭真正生效。
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("优雅关闭超时: %v", err)
+		}
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("服务启动失败: %v", err)
+		}
 	}
 }
 

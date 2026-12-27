@@ -24,8 +24,10 @@ ExecStart=/usr/local/bin/wol-server
 # JSON 数据文件位置（也可用绝对路径）
 Environment=WOOL_DATA_PATH=/var/local/wol/wol.json
 # JWT 密钥：不设置时会在数据文件 server.jwt_secret 中自动生成并持久化（推荐方式）
-# 如需显式指定（优先级高于数据文件），取消下一行注释并修改
-# Environment=WOOL_JWT_SECRET=change-me-to-a-long-random-secret
+# 如需显式指定（优先级高于数据文件），取消下一行注释并修改；长度至少 32 字节
+# Environment=WOOL_JWT_SECRET=change-me-to-a-long-random-secret-at-least-32-bytes
+# 可信反向代理（如本机 Nginx）：配置后限速会按 X-Forwarded-For 中的真实客户端 IP 计数
+# Environment=WOOL_TRUSTED_PROXIES=127.0.0.1
 # 首次启动默认管理员为 admin/admin123，请立即登录 Web 后台修改密码；
 # 如需自定义首次账号，可临时设置以下两项（创建后建议删除/注释，避免明文留存）：
 # Environment=WOOL_DEFAULT_ADMIN=admin

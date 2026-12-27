@@ -2,12 +2,16 @@ package handler
 
 import (
 	"context"
-	"embed"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,7 +23,7 @@ import (
 	"wol/internal/db"
 )
 
-// 用于在中转上下文中保存当前登录管理员信息的键。
+// 用于在请求上下文中保存当前登录管理员信息的键。
 type ctxKey string
 
 const (
@@ -30,6 +34,10 @@ const (
 const (
 	// maxBodyBytes 限制单个 JSON 请求体大小，防止超大请求耗尽内存。
 	maxBodyBytes = 1 << 20 // 1 MiB
+	// minJWTSecretBytes 是 JWT 密钥的最小长度（字符/字节），过短密钥一律拒绝启动。
+	minJWTSecretBytes = 32
+	// maxUsernameBytes 是新建管理员用户名的长度上限。
+	maxUsernameBytes = 64
 	// maxLoginFails / maxPwdFails / loginLockout 控制密码猜测失败限速。
 	maxLoginFails = 5
 	maxPwdFails   = 5
@@ -47,28 +55,57 @@ type failBucket struct {
 
 // Handler 持有依赖并对外提供 HTTP 处理能力。
 type Handler struct {
-	store      *db.Store
-	secret     string
-	cfg        *config.Config
-	loginMu    sync.Mutex
-	loginFails map[string]*failBucket
+	store          *db.Store
+	secret         string
+	loginMu        sync.Mutex
+	loginFails     map[string]*failBucket
+	trustedProxies []netip.Prefix
 }
 
-// New 创建一个 Handler。JWT 密钥必须已由配置或数据文件确定，不使用兜底弱密钥。
+// New 创建一个 Handler。JWT 密钥必须长度足够且由配置或数据文件确定，不使用兜底弱密钥。
 func New(store *db.Store, cfg *config.Config) (*Handler, error) {
-	if cfg.JWTSecret == "" {
-		return nil, errors.New("JWT 密钥为空，拒绝以不安全密钥启动")
+	if len(cfg.JWTSecret) < minJWTSecretBytes {
+		return nil, fmt.Errorf("JWT 密钥长度不足 %d 字节，拒绝以不安全密钥启动", minJWTSecretBytes)
+	}
+	proxies, err := parseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
 	}
 	return &Handler{
-		store:      store,
-		secret:     cfg.JWTSecret,
-		cfg:        cfg,
-		loginFails: make(map[string]*failBucket),
+		store:          store,
+		secret:         cfg.JWTSecret,
+		loginFails:     make(map[string]*failBucket),
+		trustedProxies: proxies,
 	}, nil
 }
 
+func parseTrustedProxies(items []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("无效的可信代理网段 %q: %w", s, err)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("无效的可信代理地址 %q: %w", s, err)
+		}
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out, nil
+}
+
 // RegisterRoutes 注册所有路由。webFS 为内嵌的 web 资源。
-func (h *Handler) RegisterRoutes(mux *http.ServeMux, webFS embed.FS) {
+func (h *Handler) RegisterRoutes(mux *http.ServeMux, webFS fs.FS) {
 	route := func(pattern string, fn http.HandlerFunc) {
 		mux.HandleFunc(pattern, h.securityHeaders(fn))
 	}
@@ -100,10 +137,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, webFS embed.FS) {
 	authed("PUT /api/admins/{id}/password", h.setAdminPassword)
 	authed("PUT /api/admins/me/password", h.changeOwnPassword)
 
-	// 静态资源与页面
+	// 静态资源与页面（静态目录禁止目录列表）
 	sub, err := fs.Sub(webFS, "web/static")
 	if err == nil {
-		mux.Handle("/static/", h.securityHeaders(http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP))
+		fileServer := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
+		mux.Handle("/static/", h.securityHeaders(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/") {
+				http.NotFound(w, r)
+				return
+			}
+			fileServer.ServeHTTP(w, r)
+		}))
 	}
 	route("GET /login", h.servePage(webFS, "web/templates/login.html"))
 	route("GET /{$}", h.servePage(webFS, "web/templates/index.html"))
@@ -141,7 +185,7 @@ func validOrigin(r *http.Request) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	return u.Host == r.Host
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
@@ -158,7 +202,17 @@ func readJSON(w http.ResponseWriter, r *http.Request, v interface{}) error {
 	defer r.Body.Close()
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	// 拒绝 JSON 文档之后的尾随内容。
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			return errors.New("请求体包含多余内容")
+		}
+		return err
+	}
+	return nil
 }
 
 func adminID(r *http.Request) int64 {
@@ -189,35 +243,30 @@ func (h *Handler) tokensFromRequest(r *http.Request) []string {
 	return tokens
 }
 
-func (h *Handler) tokenFromRequest(r *http.Request) string {
-	if tokens := h.tokensFromRequest(r); len(tokens) > 0 {
-		return tokens[0]
-	}
-	return ""
-}
-
-// authRequired 校验登录令牌及管理员当前令牌版本，并把管理员信息注入上下文。
+// authRequired 逐个尝试请求携带的令牌，校验签名、有效期、管理员存在性与令牌版本，
+// 任一有效即放行（避免失效 Cookie 遮蔽有效 Bearer），并把管理员信息注入上下文。
 func (h *Handler) authRequired(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := h.tokenFromRequest(r)
-		if token == "" {
-			writeError(w, http.StatusUnauthorized, "未登录或登录已过期")
+		for _, token := range h.tokensFromRequest(r) {
+			claims, err := auth.ParseToken(h.secret, token)
+			if err != nil {
+				continue
+			}
+			if !h.store.VerifyAdminToken(claims.AdminID, claims.TokenVersion) {
+				continue
+			}
+			ctx := context.WithValue(r.Context(), ctxAdminID, claims.AdminID)
+			ctx = context.WithValue(ctx, ctxUsername, claims.Username)
+			next(w, r.WithContext(ctx))
 			return
 		}
-		claims, err := auth.ParseToken(h.secret, token)
-		if err != nil || !h.store.VerifyAdminToken(claims.AdminID, claims.TokenVersion) {
-			writeError(w, http.StatusUnauthorized, "登录已过期，请重新登录")
-			return
-		}
-		ctx := context.WithValue(r.Context(), ctxAdminID, claims.AdminID)
-		ctx = context.WithValue(ctx, ctxUsername, claims.Username)
-		next(w, r.WithContext(ctx))
+		writeError(w, http.StatusUnauthorized, "未登录或登录已过期")
 	}
 }
 
 // servePage 返回一个直接输出内嵌 HTML 页面的处理器。
-func (h *Handler) servePage(fs embed.FS, path string) http.HandlerFunc {
-	data, err := fs.ReadFile(path)
+func (h *Handler) servePage(webFS fs.FS, path string) http.HandlerFunc {
+	data, err := fs.ReadFile(webFS, path)
 	if err != nil {
 		return func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "页面资源缺失", http.StatusInternalServerError)
@@ -231,42 +280,95 @@ func (h *Handler) servePage(fs embed.FS, path string) http.HandlerFunc {
 
 // ---------- 登录与改密限速 ----------
 
-func clientIP(r *http.Request) string {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+// clientIP 返回请求的真实客户端 IP。仅当直连地址属于可信代理（WOOL_TRUSTED_PROXIES）时
+// 才从右向左解析 X-Forwarded-For 并跳过可信代理，避免任意客户端伪造头部绕过限速。
+func (h *Handler) clientIP(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
 	}
-	return ip
+	addr, err := netip.ParseAddr(remote)
+	if err != nil {
+		return remote
+	}
+	addr = addr.Unmap()
+	if !h.isTrustedProxy(addr) {
+		return addr.String()
+	}
+	values := r.Header.Values("X-Forwarded-For")
+	for i := len(values) - 1; i >= 0; i-- {
+		parts := strings.Split(values[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			cand, err := netip.ParseAddr(strings.TrimSpace(parts[j]))
+			if err != nil {
+				continue
+			}
+			cand = cand.Unmap()
+			if h.isTrustedProxy(cand) {
+				continue
+			}
+			return cand.String()
+		}
+	}
+	return addr.String()
+}
+
+func (h *Handler) isTrustedProxy(addr netip.Addr) bool {
+	for _, p := range h.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// rateLimitIP 返回用于限速桶的 IP 键：IPv4 按单个地址，IPv6 按 /64 前缀聚合，
+// 避免攻击者通过更换 IPv6 地址后缀绕过限速。
+func (h *Handler) rateLimitIP(r *http.Request) string {
+	ip := h.clientIP(r)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }
 
 func (h *Handler) loginKey(r *http.Request, username string) string {
-	return "login|" + clientIP(r) + "|" + username
+	// 用户名大小写不敏感且长度不受信任：归一化后取摘要，保证 key 定长。
+	normalized := strings.ToLower(strings.TrimSpace(username))
+	sum := sha256.Sum256([]byte(normalized))
+	return "login|" + h.rateLimitIP(r) + "|" + hex.EncodeToString(sum[:])
 }
 
 func (h *Handler) loginIPKey(r *http.Request) string {
-	return "ip|" + clientIP(r)
+	return "ip|" + h.rateLimitIP(r)
 }
 
 func (h *Handler) passwordKey(r *http.Request, adminID int64) string {
-	return "pwd|" + clientIP(r) + "|" + strconv.FormatInt(adminID, 10)
+	return "pwd|" + h.rateLimitIP(r) + "|" + strconv.FormatInt(adminID, 10)
 }
 
 func bucketLocked(b *failBucket, now time.Time) bool {
 	return b != nil && !b.until.IsZero() && now.Before(b.until)
 }
 
-// pruneFailsLocked 控制计数桶数量；优先清理过期桶，仍超限时淘汰非本次使用的桶，
+// pruneFailsLocked 清理已过期的锁定桶，并在桶数量达到上限时淘汰非本次使用的桶，
 // 确保新的失败永远能被记录，限速不会因表满而失效。调用方必须持有 h.loginMu。
 func (h *Handler) pruneFailsLocked(now time.Time, keep ...string) {
-	if len(h.loginFails) < maxFailBuckets {
-		return
-	}
 	protected := make(map[string]bool, len(keep))
 	for _, k := range keep {
 		protected[k] = true
 	}
+	// 无论是否达到上限都清理已过期的锁定桶，避免过期键长期占用内存。
 	for k, e := range h.loginFails {
-		if !protected[k] && !e.until.IsZero() && now.After(e.until) {
+		if protected[k] || e == nil {
+			continue
+		}
+		if !e.until.IsZero() && !now.Before(e.until) {
 			delete(h.loginFails, k)
 		}
 	}
@@ -359,8 +461,14 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
+	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "用户名和密码不能为空")
+		return
+	}
+	// bcrypt 只支持最多 72 字节密码，超长输入不可能匹配任何账号，直接按凭据错误处理。
+	if len(req.Password) > maxPasswordBytes {
+		writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	key := h.loginKey(r, req.Username)
@@ -369,9 +477,9 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
 		return
 	}
-	admin, err := h.store.Authenticate(req.Username, req.Password)
+	admin, version, err := h.store.Authenticate(req.Username, req.Password)
 	if err != nil {
-		if errors.Is(err, db.ErrAuthFailed) || errors.Is(err, db.ErrNotFound) {
+		if errors.Is(err, db.ErrAuthFailed) {
 			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
@@ -381,11 +489,6 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	h.clearLoginFails(key, ipKey)
 
-	version, ok := h.store.TokenVersion(admin.ID)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "管理员不存在")
-		return
-	}
 	token, err := auth.GenerateToken(h.secret, admin.ID, admin.Username, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成令牌失败")
@@ -408,12 +511,16 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	// 同时检查 Cookie 与 Bearer：无效 Cookie 不得掩盖有效 Bearer，
-	// 递增令牌版本使对应管理员此前签发的所有 JWT 立即失效。
+	// 同时检查 Cookie 与 Bearer：无效 Cookie 不得掩盖有效 Bearer。
+	// 只有令牌版本与管理员当前版本一致的“有效会话令牌”才允许递增版本，
+	// 防止已失效的旧令牌反复退出、踢掉管理员当前的新会话。
 	bumped := make(map[int64]bool)
 	for _, token := range h.tokensFromRequest(r) {
 		claims, err := auth.ParseToken(h.secret, token)
 		if err != nil || bumped[claims.AdminID] {
+			continue
+		}
+		if !h.store.VerifyAdminToken(claims.AdminID, claims.TokenVersion) {
 			continue
 		}
 		bumped[claims.AdminID] = true

@@ -38,6 +38,13 @@ const maxConcurrentScans = 2
 
 var scanSem = make(chan struct{}, maxConcurrentScans)
 
+// lookupAddr / 超时参数抽成变量便于测试替换与缩短耗时。
+var (
+	lookupAddr            = net.DefaultResolver.LookupAddr
+	hostnameLookupTimeout = 800 * time.Millisecond
+	hostnameStageTimeout  = 2 * time.Second
+)
+
 // DefaultCIDRs 自动检测本机所有非回环 IPv4 地址所在的 /24 网段。
 func DefaultCIDRs() ([]string, error) {
 	addrs, err := net.InterfaceAddrs()
@@ -209,21 +216,41 @@ func probeAll(ips []net.IP) {
 // resolveHostnames 并发做反向 DNS 解析。
 // 每个查询限时 800ms；整个阶段最多等待 2s，超时后未完成的主机名留空——
 // 局域网内多数设备没有 PTR 记录，DNS 服务器慢响应不应拖慢整体扫描。
+//
+// 每个 goroutine 只写入独立的 names 切片（互斥锁保护），不直接触碰 hosts；
+// 阶段等待（或超时）结束后由主 goroutine 一次性把 names 拷贝进 hosts，
+// 因此即使个别解析在超时后才返回，也不会与 Scan 后续的排序/序列化产生数据竞争。
 func resolveHostnames(hosts []Host) {
-	var wg sync.WaitGroup
+	if len(hosts) == 0 {
+		return
+	}
+	ips := make([]string, len(hosts))
 	for i := range hosts {
+		ips[i] = hosts[i].IP
+	}
+	names := make([]string, len(hosts))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := range ips {
 		wg.Add(1)
-		go func(h *Host) {
+		go func(i int, ip string) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), hostnameLookupTimeout)
 			defer cancel()
 			// 使用系统解析器（Windows 上可利用 NetBIOS/DNS 缓存拿到主机名），
-			// 即使个别查询不受 ctx 控制拖尾，外层 2s 总预算也会保证整体时长。
-			names, err := net.DefaultResolver.LookupAddr(ctx, h.IP)
-			if err == nil && len(names) > 0 {
-				h.Hostname = strings.TrimSuffix(strings.TrimSpace(names[0]), ".")
+			// 即使个别查询不受 ctx 控制拖尾，外层总预算也会保证整体时长。
+			resolved, err := lookupAddr(ctx, ip)
+			if err != nil || len(resolved) == 0 {
+				return
 			}
-		}(&hosts[i])
+			name := strings.TrimSuffix(strings.TrimSpace(resolved[0]), ".")
+			if name == "" {
+				return
+			}
+			mu.Lock()
+			names[i] = name
+			mu.Unlock()
+		}(i, ips[i])
 	}
 
 	done := make(chan struct{})
@@ -233,9 +260,14 @@ func resolveHostnames(hosts []Host) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hostnameStageTimeout):
 		// 放弃等待，已解析到的保留，未完成的主机名留空。
 	}
+	mu.Lock()
+	for i, name := range names {
+		hosts[i].Hostname = name
+	}
+	mu.Unlock()
 }
 
 // isBroadcastOrMulticastMAC 判断是否为广播/组播 MAC（首字节最低位为 1）。

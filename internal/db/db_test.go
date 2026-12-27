@@ -24,7 +24,6 @@ func newStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
@@ -40,17 +39,17 @@ func TestOpenAndTokenVersion(t *testing.T) {
 	if !s.DefaultAdminCreated() {
 		t.Fatal("expected default admin to be created")
 	}
-	admins, _ := s.ListAdmins()
+	admins := s.ListAdmins()
 	if len(admins) != 1 || admins[0].Username != "admin" {
 		t.Fatalf("unexpected admins: %+v", admins)
 	}
-	if v, ok := s.TokenVersion(admins[0].ID); !ok || v != 1 {
-		t.Fatalf("token version = %d, %v", v, ok)
+	if !s.VerifyAdminToken(admins[0].ID, 1) || s.VerifyAdminToken(admins[0].ID, 2) {
+		t.Fatal("expected initial token version 1")
 	}
-	if _, err := s.Authenticate("admin", "admin123"); err != nil {
-		t.Fatalf("authenticate failed: %v", err)
+	if _, version, err := s.Authenticate("admin", "admin123"); err != nil || version != 1 {
+		t.Fatalf("authenticate failed: version=%d err=%v", version, err)
 	}
-	if _, err := s.Authenticate("nobody", "admin123"); !errors.Is(err, ErrAuthFailed) {
+	if _, _, err := s.Authenticate("nobody", "admin123"); !errors.Is(err, ErrAuthFailed) {
 		t.Fatalf("expected ErrAuthFailed, got %v", err)
 	}
 
@@ -93,7 +92,7 @@ func TestDeleteAdminAtomicLastProtection(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	admins, _ := s.ListAdmins()
+	admins := s.ListAdmins()
 	if len(admins) != 1 {
 		t.Fatalf("expected exactly 1 admin to remain, got %d", len(admins))
 	}
@@ -140,7 +139,7 @@ func TestBatchCreateDevices(t *testing.T) {
 	if len(created) != 2 {
 		t.Fatalf("created %d devices, want 2", len(created))
 	}
-	devs, _ := s.ListDevices()
+	devs := s.ListDevices()
 	if len(devs) != 2 {
 		t.Fatalf("stored %d devices, want 2", len(devs))
 	}
@@ -156,7 +155,7 @@ func TestSaveFailureRollsBackMemory(t *testing.T) {
 	if err := s.DeleteDevice(1); err == nil {
 		t.Fatal("expected save error")
 	}
-	devs, _ := s.ListDevices()
+	devs := s.ListDevices()
 	if len(devs) != 1 {
 		t.Fatalf("memory not rolled back: %d devices", len(devs))
 	}
@@ -183,7 +182,7 @@ func TestAdminUsernameCaseInsensitive(t *testing.T) {
 	if err := s.CreateAdmin("Admin", "pass1234"); !errors.Is(err, ErrDuplicate) {
 		t.Fatalf("expected ErrDuplicate for case-variant username, got %v", err)
 	}
-	if _, err := s.Authenticate("ADMIN", "admin123"); err != nil {
+	if _, _, err := s.Authenticate("ADMIN", "admin123"); err != nil {
 		t.Fatalf("case-insensitive authenticate failed: %v", err)
 	}
 }

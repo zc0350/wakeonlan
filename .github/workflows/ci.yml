@@ -17,11 +17,24 @@ jobs:
         with:
           go-version: "stable"
 
-      - name: Vet
+      - name: Vet (linux)
         run: go vet ./...
 
-      - name: Test
+      - name: Test (linux, race)
         run: go test -race ./...
 
-      - name: Build
+      - name: Build (linux)
+        run: go build ./...
+
+      # Windows 专属文件（arp_windows.go 等）也纳入编译检查。
+      - name: Vet (windows)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: go vet ./...
+
+      - name: Build (windows)
+        env:
+          GOOS: windows
+          GOARCH: amd64
         run: go build ./...

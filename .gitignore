@@ -2,6 +2,10 @@
 wol-server
 wol-server.exe
 
+# 本地编译输出专用目录（只保留占位文件）
+build/*
+!build/.gitkeep
+
 # 数据文件（运行时生成）
 *.db
 *.db-wal
