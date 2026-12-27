@@ -12,6 +12,9 @@ Group=wol
 # 工作目录（JSON 数据文件所在目录）
 WorkingDirectory=/var/local/wol
 
+# 保证系统 arp 命令在 PATH 中（局域网扫描需要）
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 # 二进制位置：/usr/local/bin（由 install.sh 安装）
 ExecStart=/usr/local/bin/wol-server
 
@@ -23,19 +26,25 @@ Environment=WOOL_DATA_PATH=/var/local/wol/wol.json
 # JWT 密钥：不设置时会在数据文件 server.jwt_secret 中自动生成并持久化（推荐方式）
 # 如需显式指定（优先级高于数据文件），取消下一行注释并修改
 # Environment=WOOL_JWT_SECRET=change-me-to-a-long-random-secret
-# 首次创建的默认管理员（可选；创建后建议删掉这两行）
-Environment=WOOL_DEFAULT_ADMIN=admin
-Environment=WOOL_DEFAULT_PASSWORD=admin123
+# 首次启动默认管理员为 admin/admin123，请立即登录 Web 后台修改密码；
+# 如需自定义首次账号，可临时设置以下两项（创建后建议删除/注释，避免明文留存）：
+# Environment=WOOL_DEFAULT_ADMIN=admin
+# Environment=WOOL_DEFAULT_PASSWORD=change-this-initial-password
 
 # 重启策略
 Restart=on-failure
 RestartSec=3
 
-# 安全加固（按需开启）
-# NoNewPrivileges=true
-# ProtectSystem=strict
-# ReadWritePaths=/var/local/wol
-# PrivateTmp=true
+# 安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/local/wol
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RemoveIPC=true
 
 [Install]
 WantedBy=multi-user.target

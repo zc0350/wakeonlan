@@ -30,7 +30,7 @@ const maxInterval = 5 * time.Second
 type Options struct {
 	// Attempts 是魔术包发送次数；<=0 时使用 DefaultAttempts，超过 20 按 20 处理。
 	Attempts int
-	// Interval 是两次发送之间的间隔；<0 时使用 DefaultInterval，超过 5s 按 5s 处理。
+	// Interval 是两次发送之间的间隔；<=0 时使用 DefaultInterval，超过 5s 按 5s 处理。
 	Interval time.Duration
 }
 
@@ -46,7 +46,7 @@ func (o Options) attempts() int {
 
 func (o Options) interval() time.Duration {
 	switch {
-	case o.Interval < 0:
+	case o.Interval <= 0:
 		return DefaultInterval
 	case o.Interval > maxInterval:
 		return maxInterval
@@ -84,10 +84,16 @@ func Wake(macStr, broadcast string, opts Options) error {
 	defer conn.Close()
 
 	// 通过底层 socket 选项 SO_BROADCAST 允许向广播地址（255.255.255.255 或子网广播）发包。
-	if raw, err := conn.SyscallConn(); err == nil {
-		raw.Control(func(fd uintptr) {
-			_ = setBroadcast(fd)
-		})
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("获取底层套接字: %w", err)
+	}
+	var sockErr error
+	if err := raw.Control(func(fd uintptr) { sockErr = setBroadcast(fd) }); err != nil {
+		return fmt.Errorf("设置 SO_BROADCAST: %w", err)
+	}
+	if sockErr != nil {
+		return fmt.Errorf("设置 SO_BROADCAST: %w", sockErr)
 	}
 
 	attempts := opts.attempts()

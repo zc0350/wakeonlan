@@ -9,6 +9,8 @@ import (
 	"wol/internal/db"
 )
 
+const maxPasswordBytes = 72 // bcrypt 上限
+
 type createAdminRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
@@ -25,8 +27,8 @@ func (h *Handler) listAdmins(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) createAdmin(w http.ResponseWriter, r *http.Request) {
 	var req createAdminRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
@@ -34,8 +36,8 @@ func (h *Handler) createAdmin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "用户名不能为空")
 		return
 	}
-	if len(req.Password) < 6 {
-		writeError(w, http.StatusBadRequest, "密码长度至少 6 位")
+	if len(req.Password) < 6 || len(req.Password) > maxPasswordBytes {
+		writeError(w, http.StatusBadRequest, "密码长度需在 6~72 字节之间")
 		return
 	}
 	if err := h.store.CreateAdmin(req.Username, req.Password); err != nil {
@@ -60,19 +62,14 @@ func (h *Handler) deleteAdmin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "不能删除当前登录的管理员")
 		return
 	}
-	// 禁止删除最后一个管理员。
-	count, err := h.store.AdminCount()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取管理员数量失败")
-		return
-	}
-	if count <= 1 {
-		writeError(w, http.StatusBadRequest, "系统至少需保留一个管理员")
-		return
-	}
+	// 「至少保留一个管理员」由 Store.DeleteAdmin 在锁内原子保证。
 	if err := h.store.DeleteAdmin(id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "管理员不存在")
+			return
+		}
+		if errors.Is(err, db.ErrLastAdmin) {
+			writeError(w, http.StatusBadRequest, "系统至少需保留一个管理员")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "删除管理员失败")
@@ -92,13 +89,18 @@ func (h *Handler) setAdminPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的管理员 ID")
 		return
 	}
-	var req setPasswordRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	// 禁止通过重置接口绕过「修改自己密码需验证旧密码」的约束。
+	if id == adminID(r) {
+		writeError(w, http.StatusBadRequest, "修改自己的密码请使用「修改我的密码」")
 		return
 	}
-	if len(req.Password) < 6 {
-		writeError(w, http.StatusBadRequest, "密码长度至少 6 位")
+	var req setPasswordRequest
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
+		return
+	}
+	if len(req.Password) < 6 || len(req.Password) > maxPasswordBytes {
+		writeError(w, http.StatusBadRequest, "密码长度需在 6~72 字节之间")
 		return
 	}
 	if err := h.store.SetAdminPassword(id, req.Password); err != nil {
@@ -120,12 +122,12 @@ type changeOwnPasswordRequest struct {
 // changeOwnPassword 当前管理员修改自己的密码（需提供旧密码）。
 func (h *Handler) changeOwnPassword(w http.ResponseWriter, r *http.Request) {
 	var req changeOwnPasswordRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
-	if len(req.NewPassword) < 6 {
-		writeError(w, http.StatusBadRequest, "新密码长度至少 6 位")
+	if len(req.NewPassword) < 6 || len(req.NewPassword) > maxPasswordBytes {
+		writeError(w, http.StatusBadRequest, "新密码长度需在 6~72 字节之间")
 		return
 	}
 	if err := h.store.ChangePassword(adminID(r), req.OldPassword, req.NewPassword); err != nil {

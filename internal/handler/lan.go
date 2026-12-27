@@ -61,11 +61,11 @@ type batchDeviceRequest struct {
 }
 
 // batchCreateDevices 处理 POST /api/devices/batch，批量添加扫描到的设备。
-// MAC 已存在或非法的条目会被跳过；请求体单次最多 500 条。
+// MAC 已存在或非法的条目会被跳过；请求体单次最多 500 条，全部数据单次落盘。
 func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 	var req batchDeviceRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	if len(req.Items) == 0 {
@@ -77,49 +77,37 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 已有设备的规范化 MAC 集合，用于跳过重复项。
-	existing := map[string]bool{}
-	if devs, err := h.store.ListDevices(); err == nil {
-		for _, d := range devs {
-			existing[model.NormalizeMAC(d.MAC)] = true
-		}
-	}
-
-	created, skipped := 0, 0
+	items := make([]model.Device, 0, len(req.Items))
 	for _, it := range req.Items {
-		mac := model.NormalizeMAC(it.MAC)
-		if _, err := net.ParseMAC(it.MAC); err != nil || mac == "" {
-			skipped++
+		mac := model.NormalizeMAC(strings.TrimSpace(it.MAC))
+		if _, err := net.ParseMAC(mac); err != nil || mac == "" {
 			continue
 		}
-		if existing[mac] {
-			skipped++
-			continue
-		}
-
 		broadcast := strings.TrimSpace(it.Broadcast)
 		if broadcast == "" {
 			broadcast = wol.DefaultBroadcast
 		} else if _, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(broadcast, "9")); err != nil {
 			broadcast = wol.DefaultBroadcast // 非法广播地址时回退默认值
 		}
-
 		name := strings.TrimSpace(it.Name)
 		if name == "" {
 			name = mac
 		}
-		d := &model.Device{
+		items = append(items, model.Device{
 			Name:      name,
 			MAC:       mac,
 			Broadcast: broadcast,
 			Notes:     strings.TrimSpace(it.Notes),
-		}
-		if _, err := h.store.CreateDevice(d); err != nil {
-			skipped++
-			continue
-		}
-		existing[mac] = true
-		created++
+		})
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"created": created, "skipped": skipped})
+
+	created, err := h.store.CreateDevices(items)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "批量添加设备失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{
+		"created": len(created),
+		"skipped": len(req.Items) - len(created),
+	})
 }

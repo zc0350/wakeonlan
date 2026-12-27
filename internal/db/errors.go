@@ -8,5 +8,8 @@ var ErrNotFound = errors.New("not found")
 // ErrAuthFailed 表示用户名或密码错误。
 var ErrAuthFailed = errors.New("invalid username or password")
 
-// ErrDuplicate 表示唯一字段（如管理员用户名）重复。
+// ErrDuplicate 表示唯一字段（管理员用户名或设备 MAC）重复。
 var ErrDuplicate = errors.New("duplicate entry")
+
+// ErrLastAdmin 表示尝试删除最后一个管理员。
+var ErrLastAdmin = errors.New("cannot delete the last admin")

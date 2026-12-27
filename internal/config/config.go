@@ -9,9 +9,9 @@ const DefaultListenAddr = ":25352"
 
 // Config 保存服务的运行时配置，全部可通过环境变量覆盖。
 type Config struct {
-	DBPath     string // JSON 数据文件路径（含设备与管理员）
-	ListenAddr string // HTTP 监听地址；留空表示未通过环境变量设置，将回退到数据文件的 server.listen
-	JWTSecret  string // 用于签发登录令牌的密钥
+	DBPath          string // JSON 数据文件路径（含设备与管理员）
+	ListenAddr      string // HTTP 监听地址；留空表示未通过环境变量设置，将回退到数据文件的 server.listen
+	JWTSecret       string // 用于签发登录令牌的密钥
 	DefaultAdmin    string // 首次启动时创建的管理员用户名
 	DefaultPassword string // 首次启动时创建的管理员密码
 }

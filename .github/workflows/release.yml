@@ -29,9 +29,9 @@ jobs:
             ext: .exe
             archive: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "stable"
 
@@ -54,7 +54,7 @@ jobs:
             tar czf "${NAME}.tar.gz" "${NAME}${{ matrix.ext }}"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
           path: wol-server-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
@@ -64,7 +64,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
           path: dist
@@ -74,7 +74,7 @@ jobs:
           cd dist
           sha256sum wol-server-* > SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/*

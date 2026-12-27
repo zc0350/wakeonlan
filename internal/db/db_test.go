@@ -1,0 +1,162 @@
+package db
+
+import (
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"wol/internal/config"
+	"wol/internal/model"
+)
+
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	cfg := &config.Config{
+		DBPath:          filepath.Join(t.TempDir(), "wol.json"),
+		DefaultAdmin:    "admin",
+		DefaultPassword: "admin123",
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestDummyHashIsValidBcrypt(t *testing.T) {
+	err := bcrypt.CompareHashAndPassword([]byte(DummyHash), []byte("wrong-password"))
+	if !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+		t.Fatalf("DummyHash invalid: %v", err)
+	}
+}
+
+func TestOpenAndTokenVersion(t *testing.T) {
+	s := newStore(t)
+	if !s.DefaultAdminCreated() {
+		t.Fatal("expected default admin to be created")
+	}
+	admins, _ := s.ListAdmins()
+	if len(admins) != 1 || admins[0].Username != "admin" {
+		t.Fatalf("unexpected admins: %+v", admins)
+	}
+	if v, ok := s.TokenVersion(admins[0].ID); !ok || v != 1 {
+		t.Fatalf("token version = %d, %v", v, ok)
+	}
+	if _, err := s.Authenticate("admin", "admin123"); err != nil {
+		t.Fatalf("authenticate failed: %v", err)
+	}
+	if _, err := s.Authenticate("nobody", "admin123"); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed, got %v", err)
+	}
+
+	if err := s.BumpTokenVersion(admins[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if s.VerifyAdminToken(admins[0].ID, 1) || !s.VerifyAdminToken(admins[0].ID, 2) {
+		t.Fatal("token version bump did not invalidate old token")
+	}
+	if err := s.ChangePassword(admins[0].ID, "admin123", "newpass123"); err != nil {
+		t.Fatal(err)
+	}
+	if s.VerifyAdminToken(admins[0].ID, 2) {
+		t.Fatal("password change did not invalidate token")
+	}
+}
+
+func TestDeleteAdminAtomicLastProtection(t *testing.T) {
+	s := newStore(t)
+	if err := s.DeleteAdmin(1); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("expected ErrLastAdmin, got %v", err)
+	}
+	for i := 2; i <= 4; i++ {
+		if err := s.CreateAdmin("admin"+string(rune('0'+i)), "pass1234"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	var lastErrCount int
+	var mu sync.Mutex
+	for i := int64(1); i <= 4; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			if err := s.DeleteAdmin(id); errors.Is(err, ErrLastAdmin) {
+				mu.Lock()
+				lastErrCount++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	admins, _ := s.ListAdmins()
+	if len(admins) != 1 {
+		t.Fatalf("expected exactly 1 admin to remain, got %d", len(admins))
+	}
+	if lastErrCount != 1 {
+		t.Fatalf("expected 1 ErrLastAdmin, got %d", lastErrCount)
+	}
+}
+
+func TestDeviceMACNormalizationAndUniqueness(t *testing.T) {
+	s := newStore(t)
+	d := &model.Device{Name: "PC", MAC: "aa-bb-cc-dd-ee-ff"}
+	id, err := s.CreateDevice(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.MAC != "AA:BB:CC:DD:EE:FF" {
+		t.Fatalf("MAC not normalized: %s", d.MAC)
+	}
+	dup := &model.Device{Name: "Dup", MAC: "AA:BB:CC:DD:EE:FF"}
+	if _, err := s.CreateDevice(dup); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("expected ErrDuplicate, got %v", err)
+	}
+	d2 := &model.Device{ID: id, Name: "PC2", MAC: "11:22:33:44:55:66"}
+	if err := s.UpdateDevice(d2); err != nil {
+		t.Fatal(err)
+	}
+	if d2.MAC != "11:22:33:44:55:66" {
+		t.Fatalf("updated MAC = %s", d2.MAC)
+	}
+}
+
+func TestBatchCreateDevices(t *testing.T) {
+	s := newStore(t)
+	items := []model.Device{
+		{Name: "A", MAC: "aa-bb-cc-dd-ee-01"},
+		{Name: "B", MAC: "AA:BB:CC:DD:EE:01"}, // 重复
+		{Name: "C", MAC: "invalid"},           // 非法
+		{Name: "D", MAC: "aa:bb:cc:dd:ee:02"},
+	}
+	created, err := s.CreateDevices(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created) != 2 {
+		t.Fatalf("created %d devices, want 2", len(created))
+	}
+	devs, _ := s.ListDevices()
+	if len(devs) != 2 {
+		t.Fatalf("stored %d devices, want 2", len(devs))
+	}
+}
+
+func TestSaveFailureRollsBackMemory(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.CreateDevice(&model.Device{Name: "PC", MAC: "AA:BB:CC:DD:EE:FF"}); err != nil {
+		t.Fatal(err)
+	}
+	// 令落盘目标不可达，注入写失败。
+	s.path = filepath.Join(t.TempDir(), "missing-dir", "wol.json")
+	if err := s.DeleteDevice(1); err == nil {
+		t.Fatal("expected save error")
+	}
+	devs, _ := s.ListDevices()
+	if len(devs) != 1 {
+		t.Fatalf("memory not rolled back: %d devices", len(devs))
+	}
+}

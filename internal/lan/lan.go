@@ -27,8 +27,13 @@ type Host struct {
 	Hostname string `json:"hostname,omitempty"`
 }
 
-// maxScanHosts 限制单次扫描的主机地址数量，防止误扫超大网段（如 0.0.0.0/0）。
+// maxScanHosts 限制单次扫描的主机地址总数，防止误扫超大网段（如 0.0.0.0/0）。
 const maxScanHosts = 4096
+
+// maxConcurrentScans 限制同时进行的扫描请求数，防止并发扫描耗尽 fd/内存。
+const maxConcurrentScans = 2
+
+var scanSem = make(chan struct{}, maxConcurrentScans)
 
 // DefaultCIDRs 自动检测本机所有非回环 IPv4 地址所在的 /24 网段。
 func DefaultCIDRs() ([]string, error) {
@@ -62,6 +67,13 @@ func DefaultCIDRs() ([]string, error) {
 // Scan 扫描给定网段（如 192.168.1.0/24），返回发现的 IP+MAC 列表。
 // 结果按 IP 升序排列，同一 MAC 只保留一个条目，组播/广播 MAC 已过滤。
 func Scan(cidrs []string) ([]Host, error) {
+	select {
+	case scanSem <- struct{}{}:
+		defer func() { <-scanSem }()
+	default:
+		return nil, errors.New("扫描任务繁忙，请稍后再试")
+	}
+
 	var targets []net.IP
 	for _, c := range cidrs {
 		c = strings.TrimSpace(c)
@@ -75,11 +87,12 @@ func Scan(cidrs []string) ([]Host, error) {
 		if ipnet.IP.To4() == nil {
 			return nil, fmt.Errorf("仅支持 IPv4 网段：%s", c)
 		}
-		hosts := hostIPs(ipnet)
-		if len(hosts) > maxScanHosts {
-			return nil, fmt.Errorf("网段 %s 包含 %d 个主机地址，超过单次上限 %d，请缩小范围", c, len(hosts), maxScanHosts)
+		// 先做纯算术预检，绝不在超限网段上分配主机切片，避免 OOM。
+		count := hostCount(ipnet)
+		if count > maxScanHosts || uint64(len(targets))+count > maxScanHosts {
+			return nil, fmt.Errorf("网段 %s 包含 %d 个主机地址，超过单次上限 %d，请缩小范围", c, count, maxScanHosts)
 		}
-		targets = append(targets, hosts...)
+		targets = append(targets, hostIPs(ipnet)...)
 	}
 	if len(targets) == 0 {
 		return nil, errors.New("网段内没有可扫描的主机地址")
@@ -121,6 +134,15 @@ func Scan(cidrs []string) ([]Host, error) {
 	return out, nil
 }
 
+// hostCount 纯算术计算网段可用主机数，不分配切片。
+func hostCount(ipnet *net.IPNet) uint64 {
+	ones, _ := ipnet.Mask.Size()
+	if ones >= 31 {
+		return 1
+	}
+	return (uint64(1) << (32 - ones)) - 2
+}
+
 // hostIPs 枚举网段内所有可用主机地址（排除网络地址与广播地址；/31、/32 原样返回）。
 func hostIPs(ipnet *net.IPNet) []net.IP {
 	base := ipnet.IP.To4()
@@ -128,10 +150,10 @@ func hostIPs(ipnet *net.IPNet) []net.IP {
 	if ones >= 31 {
 		return []net.IP{base}
 	}
-	network := binary.BigEndian.Uint32(base)
+	network := uint64(binary.BigEndian.Uint32(base))
 	size := uint64(1) << (32 - ones)
-	start := uint64(network) + 1
-	end := uint64(network) + size - 2
+	start := network + 1
+	end := network + size - 2
 
 	out := make([]net.IP, 0, end-start+1)
 	for i := start; i <= end; i++ {
@@ -144,15 +166,29 @@ func hostIPs(ipnet *net.IPNet) []net.IP {
 
 // probeAll 并发向各 IP 的 UDP 9 端口写入 1 字节，触发内核 ARP 解析。
 // 目标端口无需有进程监听；即使包被丢弃，ARP 解析也已经发生。
+// 整体探测预算 5s，避免大量不可达路由导致请求悬挂。
 func probeAll(ips []net.IP) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	sem := make(chan struct{}, 128)
 	var wg sync.WaitGroup
 	for _, ip := range ips {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(ip net.IP) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			conn, err := net.DialTimeout("udp", net.JoinHostPort(ip.String(), "9"), 300*time.Millisecond)
 			if err != nil {
 				return
@@ -168,7 +204,7 @@ func probeAll(ips []net.IP) {
 }
 
 // resolveHostnames 并发做反向 DNS 解析。
-// 每个查询限时 400ms；整个阶段最多等待 1.2s，超时后未完成的主机名留空——
+// 每个查询限时 800ms；整个阶段最多等待 2s，超时后未完成的主机名留空——
 // 局域网内多数设备没有 PTR 记录，DNS 服务器慢响应不应拖慢整体扫描。
 func resolveHostnames(hosts []Host) {
 	var wg sync.WaitGroup
@@ -201,6 +237,9 @@ func resolveHostnames(hosts []Host) {
 
 // isBroadcastOrMulticastMAC 判断是否为广播/组播 MAC（首字节最低位为 1）。
 func isBroadcastOrMulticastMAC(mac string) bool {
+	if len(mac) < 2 {
+		return true
+	}
 	first, err := strconv.ParseUint(mac[0:2], 16, 8)
 	if err != nil {
 		return true

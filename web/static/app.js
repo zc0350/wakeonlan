@@ -3,11 +3,14 @@
 // ---------- 通用工具 ----------
 const $ = (sel) => document.querySelector(sel);
 
+let toastTimer = null;
+
 function toast(msg, type) {
   const el = $('#toast');
   el.textContent = msg;
   el.className = 'toast show' + (type ? ' ' + type : '');
-  setTimeout(() => { el.className = 'toast'; }, 2600);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; toastTimer = null; }, 2600);
 }
 
 async function api(path, options = {}) {
@@ -44,7 +47,8 @@ async function init() {
     const me = await api('/api/me');
     $('#curUser').textContent = me.username;
   } catch (e) {
-    return; // 已被 api() 重定向
+    if (e.message !== 'unauthorized') toast('加载用户信息失败：' + e.message, 'err');
+    return; // 401 时已被 api() 重定向
   }
   bindTabs();
   bindDeviceEvents();
@@ -69,7 +73,13 @@ function bindTabs() {
 
 // ---------- 设备管理 ----------
 async function loadDevices() {
-  const data = await api('/api/devices');
+  let data;
+  try {
+    data = await api('/api/devices');
+  } catch (e) {
+    toast('加载设备失败：' + e.message, 'err');
+    return;
+  }
   const body = $('#deviceBody');
   body.innerHTML = '';
   const devices = data.devices || [];
@@ -148,7 +158,13 @@ async function saveDevice() {
 }
 
 async function editDevice(id) {
-  const data = await api('/api/devices');
+  let data;
+  try {
+    data = await api('/api/devices');
+  } catch (e) {
+    toast('加载设备失败：' + e.message, 'err');
+    return;
+  }
   const d = (data.devices || []).find((x) => x.id === id);
   if (!d) return;
   $('#deviceModalTitle').textContent = '编辑设备';
@@ -217,7 +233,7 @@ function showWakeResults(results) {
   div.style.marginTop = '14px';
   div.innerHTML = html;
   $('#tab-devices').appendChild(div);
-  setTimeout(() => { if (div) div.remove(); }, 8000);
+  setTimeout(() => { div.remove(); }, 8000);
 }
 
 // ---------- 局域网扫描 ----------
@@ -313,7 +329,13 @@ async function addScanned() {
 
 // ---------- 管理员管理 ----------
 async function loadAdmins() {
-  const data = await api('/api/admins');
+  let data;
+  try {
+    data = await api('/api/admins');
+  } catch (e) {
+    toast('加载管理员失败：' + e.message, 'err');
+    return;
+  }
   const body = $('#adminBody');
   body.innerHTML = '';
   const admins = data.admins || [];
@@ -420,7 +442,7 @@ function bindMyPwdEvents() {
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 init();

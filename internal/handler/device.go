@@ -6,11 +6,19 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"wol/internal/db"
 	"wol/internal/model"
 	"wol/internal/wol"
+)
+
+const (
+	// maxWakeIDs 限制单次批量唤醒的设备数量。
+	maxWakeIDs = 100
+	// maxConcurrentWakes 限制并发唤醒发包数，避免大量 goroutine/socket 堆积。
+	maxConcurrentWakes = 8
 )
 
 // deviceRequest 是创建设备/更新设备时的请求体。
@@ -24,7 +32,7 @@ type deviceRequest struct {
 // validate 校验设备字段，返回规范化后的数据或错误。
 func (r *deviceRequest) validate() error {
 	r.Name = strings.TrimSpace(r.Name)
-	r.MAC = strings.TrimSpace(r.MAC)
+	r.MAC = model.NormalizeMAC(strings.TrimSpace(r.MAC))
 	r.Broadcast = strings.TrimSpace(r.Broadcast)
 	if r.Name == "" {
 		return errors.New("设备名称不能为空")
@@ -52,8 +60,8 @@ func (h *Handler) listDevices(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) createDevice(w http.ResponseWriter, r *http.Request) {
 	var req deviceRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	if err := req.validate(); err != nil {
@@ -68,6 +76,10 @@ func (h *Handler) createDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := h.store.CreateDevice(d)
 	if err != nil {
+		if errors.Is(err, db.ErrDuplicate) {
+			writeError(w, http.StatusConflict, "该 MAC 地址已存在")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "创建设备失败")
 		return
 	}
@@ -82,8 +94,8 @@ func (h *Handler) updateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req deviceRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	if err := req.validate(); err != nil {
@@ -100,6 +112,10 @@ func (h *Handler) updateDevice(w http.ResponseWriter, r *http.Request) {
 	if err := h.store.UpdateDevice(d); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "设备不存在")
+			return
+		}
+		if errors.Is(err, db.ErrDuplicate) {
+			writeError(w, http.StatusConflict, "该 MAC 地址已存在")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "更新设备失败")
@@ -161,27 +177,50 @@ type wakeRequest struct {
 
 func (h *Handler) wakeDevices(w http.ResponseWriter, r *http.Request) {
 	var req wakeRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	if len(req.IDs) == 0 {
 		writeError(w, http.StatusBadRequest, "未选择任何设备")
 		return
 	}
-	devices, err := h.store.GetDevicesByIDs(req.IDs)
+	if len(req.IDs) > maxWakeIDs {
+		writeError(w, http.StatusBadRequest, "单次最多唤醒 100 台设备")
+		return
+	}
+	// 去重，避免重复发送魔术包。
+	seen := make(map[int64]bool, len(req.IDs))
+	ids := make([]int64, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	devices, err := h.store.GetDevicesByIDs(ids)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "读取设备失败")
 		return
 	}
-	results := make([]wakeResult, 0, len(devices))
-	for _, d := range devices {
-		res := wakeResult{ID: d.ID, Name: d.Name, MAC: d.MAC}
-		if err := wol.Wake(d.MAC, d.Broadcast, h.wakeOptions()); err != nil {
-			res.Error = err.Error()
-		}
-		results = append(results, res)
+	results := make([]wakeResult, len(devices))
+	opts := h.wakeOptions()
+	sem := make(chan struct{}, maxConcurrentWakes)
+	var wg sync.WaitGroup
+	for i, d := range devices {
+		wg.Add(1)
+		go func(i int, d model.Device) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			res := wakeResult{ID: d.ID, Name: d.Name, MAC: d.MAC}
+			if err := wol.Wake(d.MAC, d.Broadcast, opts); err != nil {
+				res.Error = err.Error()
+			}
+			results[i] = res
+		}(i, d)
 	}
+	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]interface{}{"results": results})
 }
 

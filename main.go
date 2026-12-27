@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
 	"embed"
+	"errors"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"wol/internal/config"
 	"wol/internal/db"
@@ -22,14 +28,17 @@ func main() {
 
 	log.Printf("Wake-on-LAN 管理后台 %s", version)
 	log.Printf("数据文件(JSON): %s", cfg.DBPath)
-	log.Printf("默认管理员账号: %s / %s (首次启动创建，请尽快修改密码)",
-		cfg.DefaultAdmin, cfg.DefaultPassword)
 
 	store, err := db.Open(cfg)
 	if err != nil {
 		log.Fatalf("初始化数据文件失败: %v", err)
 	}
 	defer store.Close()
+
+	if store.DefaultAdminCreated() {
+		log.Printf("首次启动已创建默认管理员账号: %s / %s（请立即登录后修改密码）",
+			cfg.DefaultAdmin, cfg.DefaultPassword)
+	}
 
 	// JWT 密钥优先级：环境变量 WOOL_JWT_SECRET > 数据文件 server.jwt_secret
 	// （数据文件中没有且环境变量未设置时，Open 已自动生成并写回文件）。
@@ -63,14 +72,36 @@ func main() {
 
 	log.Printf("监听地址: %s（来源：%s）", listen, source)
 
-	h := handler.New(store, cfg)
+	h, err := handler.New(store, cfg)
+	if err != nil {
+		log.Fatalf("初始化 HTTP 处理器失败: %v", err)
+	}
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux, webFS)
 
+	srv := &http.Server{
+		Addr:              listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
 	log.Printf("Wake-on-LAN 管理后台已启动，监听 %s", listen)
-	log.Printf("打开浏览器访问: http://localhost%s/", listen)
-	if err := http.ListenAndServe(listen, mux); err != nil {
+	log.Printf("打开浏览器访问: %s", browseURL(listen))
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("服务启动失败: %v", err)
 	}
 }
@@ -86,4 +117,12 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
+}
+
+// browseURL 根据监听地址生成可访问的浏览器 URL。
+func browseURL(listen string) string {
+	if strings.HasPrefix(listen, ":") {
+		return "http://localhost" + listen + "/"
+	}
+	return "http://" + listen + "/"
 }

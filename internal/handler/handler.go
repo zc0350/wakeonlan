@@ -4,10 +4,14 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"io/fs"
 	"errors"
+	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"wol/internal/auth"
 	"wol/internal/config"
@@ -22,59 +26,116 @@ const (
 	ctxUsername ctxKey = "username"
 )
 
-// Handler 持有依赖并对外提供 HTTP 处理能力。
-type Handler struct {
-	store  *db.Store
-	secret string
-	cfg    *config.Config
+const (
+	// maxBodyBytes 限制单个 JSON 请求体大小，防止超大请求耗尽内存。
+	maxBodyBytes = 1 << 20 // 1 MiB
+	// maxLoginFails / loginLockout 控制登录失败限速，缓解在线密码爆破。
+	maxLoginFails = 5
+	loginLockout  = 60 * time.Second
+)
+
+type loginFail struct {
+	count int
+	until time.Time
 }
 
-// New 创建一个 Handler。
-func New(store *db.Store, cfg *config.Config) *Handler {
-	secret := cfg.JWTSecret
-	if secret == "" {
-		// 未配置密钥时退回一个开发默认值，并在日志中告警（见 main）。
-		secret = "dev-insecure-secret-change-me"
+// Handler 持有依赖并对外提供 HTTP 处理能力。
+type Handler struct {
+	store      *db.Store
+	secret     string
+	cfg        *config.Config
+	loginMu    sync.Mutex
+	loginFails map[string]*loginFail
+}
+
+// New 创建一个 Handler。JWT 密钥必须已由配置或数据文件确定，不使用兜底弱密钥。
+func New(store *db.Store, cfg *config.Config) (*Handler, error) {
+	if cfg.JWTSecret == "" {
+		return nil, errors.New("JWT 密钥为空，拒绝以不安全密钥启动")
 	}
-	return &Handler{store: store, secret: secret, cfg: cfg}
+	return &Handler{
+		store:      store,
+		secret:     cfg.JWTSecret,
+		cfg:        cfg,
+		loginFails: make(map[string]*loginFail),
+	}, nil
 }
 
 // RegisterRoutes 注册所有路由。webFS 为内嵌的 web 资源。
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, webFS embed.FS) {
+	route := func(pattern string, fn http.HandlerFunc) {
+		mux.HandleFunc(pattern, h.securityHeaders(fn))
+	}
+	authed := func(pattern string, fn http.HandlerFunc) {
+		mux.HandleFunc(pattern, h.securityHeaders(h.authRequired(fn)))
+	}
+
 	// 认证相关
-	mux.HandleFunc("POST /api/login", h.login)
-	mux.HandleFunc("POST /api/logout", h.logout)
-	mux.HandleFunc("GET /api/me", h.authRequired(h.me))
+	route("POST /api/login", h.login)
+	route("POST /api/logout", h.logout)
+	authed("GET /api/me", h.me)
 
 	// 设备相关（均需登录）
-	mux.HandleFunc("GET /api/devices", h.authRequired(h.listDevices))
-	mux.HandleFunc("POST /api/devices", h.authRequired(h.createDevice))
-	mux.HandleFunc("POST /api/devices/batch", h.authRequired(h.batchCreateDevices))
-	mux.HandleFunc("PUT /api/devices/{id}", h.authRequired(h.updateDevice))
-	mux.HandleFunc("DELETE /api/devices/{id}", h.authRequired(h.deleteDevice))
-	mux.HandleFunc("POST /api/devices/{id}/wake", h.authRequired(h.wakeDevice))
-	mux.HandleFunc("POST /api/devices/wake", h.authRequired(h.wakeDevices))
+	authed("GET /api/devices", h.listDevices)
+	authed("POST /api/devices", h.createDevice)
+	authed("POST /api/devices/batch", h.batchCreateDevices)
+	authed("PUT /api/devices/{id}", h.updateDevice)
+	authed("DELETE /api/devices/{id}", h.deleteDevice)
+	authed("POST /api/devices/{id}/wake", h.wakeDevice)
+	authed("POST /api/devices/wake", h.wakeDevices)
 
 	// 局域网扫描（需登录）
-	mux.HandleFunc("GET /api/lan/scan", h.authRequired(h.scanLAN))
+	authed("GET /api/lan/scan", h.scanLAN)
 
 	// 管理员相关（均需登录）
-	mux.HandleFunc("GET /api/admins", h.authRequired(h.listAdmins))
-	mux.HandleFunc("POST /api/admins", h.authRequired(h.createAdmin))
-	mux.HandleFunc("DELETE /api/admins/{id}", h.authRequired(h.deleteAdmin))
-	mux.HandleFunc("PUT /api/admins/{id}/password", h.authRequired(h.setAdminPassword))
-	mux.HandleFunc("PUT /api/admins/me/password", h.authRequired(h.changeOwnPassword))
+	authed("GET /api/admins", h.listAdmins)
+	authed("POST /api/admins", h.createAdmin)
+	authed("DELETE /api/admins/{id}", h.deleteAdmin)
+	authed("PUT /api/admins/{id}/password", h.setAdminPassword)
+	authed("PUT /api/admins/me/password", h.changeOwnPassword)
 
 	// 静态资源与页面
 	sub, err := fs.Sub(webFS, "web/static")
 	if err == nil {
-		mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(sub))))
+		mux.Handle("/static/", h.securityHeaders(http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP))
 	}
-	mux.HandleFunc("GET /login", h.servePage(webFS, "web/templates/login.html"))
-	mux.HandleFunc("GET /{$}", h.servePage(webFS, "web/templates/index.html"))
+	route("GET /login", h.servePage(webFS, "web/templates/login.html"))
+	route("GET /{$}", h.servePage(webFS, "web/templates/index.html"))
 }
 
 // ---------- 辅助函数 ----------
+
+func (h *Handler) securityHeaders(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+				"img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+
+		// 防御跨站状态变更请求（SameSite=Lax 之外的补充）。
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if !validOrigin(r) {
+				writeError(w, http.StatusForbidden, "非法的请求来源")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func validOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true // 允许 curl/脚本客户端调用 API
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return u.Host == r.Host
+}
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -86,9 +147,9 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func readJSON(r *http.Request, v interface{}) error {
+func readJSON(w http.ResponseWriter, r *http.Request, v interface{}) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(r.Body)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
 	return dec.Decode(v)
 }
@@ -118,7 +179,7 @@ func (h *Handler) tokenFromRequest(r *http.Request) string {
 	return ""
 }
 
-// authRequired 是一个中间件：校验登录令牌，并把管理员信息注入上下文。
+// authRequired 校验登录令牌及管理员当前令牌版本，并把管理员信息注入上下文。
 func (h *Handler) authRequired(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := h.tokenFromRequest(r)
@@ -127,7 +188,7 @@ func (h *Handler) authRequired(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		claims, err := auth.ParseToken(h.secret, token)
-		if err != nil {
+		if err != nil || !h.store.VerifyAdminToken(claims.AdminID, claims.TokenVersion) {
 			writeError(w, http.StatusUnauthorized, "登录已过期，请重新登录")
 			return
 		}
@@ -147,8 +208,65 @@ func (h *Handler) servePage(fs embed.FS, path string) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(data)
+		_, _ = w.Write(data)
 	}
+}
+
+// ---------- 登录限速 ----------
+
+func (h *Handler) loginKey(r *http.Request, username string) string {
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	return ip + "|" + username
+}
+
+func (h *Handler) loginAllowed(key string) bool {
+	now := time.Now()
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	if e, ok := h.loginFails[key]; ok && now.Before(e.until) {
+		return false
+	}
+	return true
+}
+
+func (h *Handler) recordLoginFail(key string) {
+	now := time.Now()
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+	// 惰性清理过期记录，控制内存占用。
+	if len(h.loginFails) > 1000 {
+		for k, e := range h.loginFails {
+			if !e.until.IsZero() && now.After(e.until) {
+				delete(h.loginFails, k)
+			}
+		}
+	}
+	if len(h.loginFails) > 2000 {
+		return
+	}
+	e := h.loginFails[key]
+	if e == nil {
+		e = &loginFail{}
+		h.loginFails[key] = e
+	} else if !e.until.IsZero() && now.After(e.until) {
+		// 锁定已过期，重新开始计数。
+		e.count = 0
+		e.until = time.Time{}
+	}
+	e.count++
+	if e.count >= maxLoginFails {
+		e.until = now.Add(loginLockout)
+		e.count = 0
+	}
+}
+
+func (h *Handler) clearLoginFails(key string) {
+	h.loginMu.Lock()
+	delete(h.loginFails, key)
+	h.loginMu.Unlock()
 }
 
 // ---------- 认证接口 ----------
@@ -160,34 +278,49 @@ type loginRequest struct {
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, badRequestStatus(err), "请求格式错误")
 		return
 	}
 	if req.Username == "" || req.Password == "" {
 		writeError(w, http.StatusBadRequest, "用户名和密码不能为空")
 		return
 	}
+	key := h.loginKey(r, req.Username)
+	if !h.loginAllowed(key) {
+		writeError(w, http.StatusTooManyRequests, "登录失败次数过多，请稍后再试")
+		return
+	}
 	admin, err := h.store.Authenticate(req.Username, req.Password)
 	if err != nil {
 		if errors.Is(err, db.ErrAuthFailed) || errors.Is(err, db.ErrNotFound) {
+			h.recordLoginFail(key)
 			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "登录失败")
 		return
 	}
-	token, err := auth.GenerateToken(h.secret, admin.ID, admin.Username)
+	h.clearLoginFails(key)
+
+	version, ok := h.store.TokenVersion(admin.ID)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "管理员不存在")
+		return
+	}
+	token, err := auth.GenerateToken(h.secret, admin.ID, admin.Username, version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "生成令牌失败")
 		return
 	}
+	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(auth.TokenTTL.Seconds()),
 	})
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -197,11 +330,22 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
+	// 递增令牌版本，使该管理员此前签发的所有 JWT 立即失效（含 Bearer 令牌）。
+	if c, err := r.Cookie("token"); err == nil && c.Value != "" {
+		if claims, err := auth.ParseToken(h.secret, c.Value); err == nil {
+			_ = h.store.BumpTokenVersion(claims.AdminID)
+		}
+	} else if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
+		if claims, err := auth.ParseToken(h.secret, strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))); err == nil {
+			_ = h.store.BumpTokenVersion(claims.AdminID)
+		}
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"message": "已退出登录"})
@@ -212,4 +356,12 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		"id":       adminID(r),
 		"username": username(r),
 	})
+}
+
+func badRequestStatus(err error) int {
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
 }

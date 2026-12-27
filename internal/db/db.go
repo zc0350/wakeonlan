@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,10 +21,12 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// adminRecord 是带密码哈希的内部记录，仅用于数据文件读写。
+// adminRecord 是带密码哈希与令牌版本的内部记录，仅用于数据文件读写。
+// TokenVersion 递增会使该管理员此前签发的所有 JWT 立即失效。
 type adminRecord struct {
 	model.Admin
 	PasswordHash string `json:"password_hash"`
+	TokenVersion int64  `json:"token_version"`
 }
 
 // ServerConfig 是数据文件中可选的服务器配置段。
@@ -44,15 +48,17 @@ type fileData struct {
 	Admins  []adminRecord  `json:"admins"`
 }
 
-// Store 基于单个 JSON 文件的存储层。适用于小数据量场景：
+// Store 基于单个 JSON 文件的存储层。适用于小数据量、单实例场景：
 //   - 全部数据常驻内存，写操作即时落盘（全量重写）；
-//   - 落盘采用"临时文件 + rename 原子替换"，崩溃不会损坏数据；
-//   - 每次落盘前把上一版备份为 <path>.bak，便于误改后恢复；
-//   - 所有方法经互斥锁串行化，规避 HTTP 并发读写竞争。
+//   - 落盘采用"唯一临时文件 + fsync + rename 原子替换"，崩溃不会损坏数据；
+//   - 每次落盘前把上一版备份为 <path>.bak（同样原子写入）；
+//   - 所有方法经互斥锁串行化，规避 HTTP 并发读写竞争；
+//   - 写盘失败时自动回滚内存状态，避免内存与磁盘不一致。
 type Store struct {
-	mu   sync.Mutex
-	path string
-	data fileData
+	mu                  sync.Mutex
+	path                string
+	data                fileData
+	createdDefaultAdmin bool
 }
 
 // Open 读取（必要时创建）JSON 数据文件，并在没有任何管理员时初始化默认账号。
@@ -101,6 +107,14 @@ func Open(cfg *config.Config) (*Store, error) {
 		needSave = true
 	}
 
+	// 旧数据文件没有 token_version（为 0），统一提升为 1，使旧版本签发的令牌全部失效。
+	for i := range s.data.Admins {
+		if s.data.Admins[i].TokenVersion < 1 {
+			s.data.Admins[i].TokenVersion = 1
+			needSave = true
+		}
+	}
+
 	// JWT 密钥：环境变量未提供且文件中没有时，生成随机密钥并持久化，
 	// 保证密钥跨重启稳定（重启后已登录用户无需重新登录）。
 	if cfg.JWTSecret == "" && s.data.Server.JWTSecret == "" {
@@ -116,7 +130,9 @@ func Open(cfg *config.Config) (*Store, error) {
 		if err := s.CreateAdmin(cfg.DefaultAdmin, cfg.DefaultPassword); err != nil {
 			return nil, fmt.Errorf("创建默认管理员: %w", err)
 		}
-		needSave = false // CreateAdmin 内部已落盘
+		s.createdDefaultAdmin = true
+		// CreateAdmin 内部已落盘（包含本函数中对 Server 段的补写）。
+		needSave = false
 	}
 
 	if needSave {
@@ -129,6 +145,9 @@ func Open(cfg *config.Config) (*Store, error) {
 	}
 	return s, nil
 }
+
+// DefaultAdminCreated 报告本次启动是否新建了默认管理员账号。
+func (s *Store) DefaultAdminCreated() bool { return s.createdDefaultAdmin }
 
 // ListenAddr 返回数据文件中配置的监听地址（server.listen），未配置时返回空串。
 func (s *Store) ListenAddr() string {
@@ -179,6 +198,29 @@ func generateSecret() (string, error) {
 // Close 对 JSON 存储无需处理（写操作均已即时落盘）。
 func (s *Store) Close() error { return nil }
 
+// mutate 在锁内执行 fn 并原子落盘；落盘失败时从快照恢复内存数据。
+// fn 必须只修改 s.data，不得自行调用 save。
+func (s *Store) mutate(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	snapshot, err := json.Marshal(s.data)
+	if err != nil {
+		return fmt.Errorf("备份内存数据: %w", err)
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	if err := s.save(); err != nil {
+		var restore fileData
+		if json.Unmarshal(snapshot, &restore) == nil {
+			s.data = restore
+		}
+		return err
+	}
+	return nil
+}
+
 // save 把内存数据原子写入磁盘。调用方必须已持有 s.mu。
 func (s *Store) save() error {
 	raw, err := json.MarshalIndent(s.data, "", "  ")
@@ -189,15 +231,42 @@ func (s *Store) save() error {
 
 	// 备份上一版数据（尽力而为，失败不影响主流程）。
 	if bak, err := os.ReadFile(s.path); err == nil {
-		_ = os.WriteFile(s.path+".bak", bak, 0o600)
+		_ = atomicWriteFile(s.path+".bak", bak)
 	}
+	return atomicWriteFile(s.path, raw)
+}
 
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+// atomicWriteFile 使用唯一临时文件 + fsync + rename 原子替换目标文件。
+func atomicWriteFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".wol-tmp-*")
+	if err != nil {
+		return fmt.Errorf("创建临时文件: %w", err)
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("设置临时文件权限: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("写入临时文件: %w", err)
 	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		return fmt.Errorf("原子替换数据文件: %w", err)
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("同步临时文件: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("原子替换文件 %s: %w", path, err)
+	}
+	// 目录项持久化；Windows 上目录 fsync 可能失败，忽略即可。
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
 	}
 	return nil
 }
@@ -229,27 +298,27 @@ func (s *Store) nextDeviceID() int64 {
 // CreateAdmin 创建一个新管理员，密码会被 bcrypt 哈希后存储。
 // 用户名重复时返回 ErrDuplicate。
 func (s *Store) CreateAdmin(username, password string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, a := range s.data.Admins {
-		if a.Username == username {
-			return ErrDuplicate
-		}
-	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	s.data.Admins = append(s.data.Admins, adminRecord{
-		Admin: model.Admin{
-			ID:        s.nextAdminID(),
-			Username:  username,
-			CreatedAt: time.Now().UTC(),
-		},
-		PasswordHash: string(hash),
+	return s.mutate(func() error {
+		for _, a := range s.data.Admins {
+			if a.Username == username {
+				return ErrDuplicate
+			}
+		}
+		s.data.Admins = append(s.data.Admins, adminRecord{
+			Admin: model.Admin{
+				ID:        s.nextAdminID(),
+				Username:  username,
+				CreatedAt: time.Now().UTC(),
+			},
+			PasswordHash: string(hash),
+			TokenVersion: 1,
+		})
+		return nil
 	})
-	return s.save()
 }
 
 // ListAdmins 返回所有管理员（不含密码）。
@@ -282,96 +351,188 @@ func (s *Store) findAdminByIDLocked(id int64) (*adminRecord, int, bool) {
 	return nil, 0, false
 }
 
+// DummyHash 是供登录防用户名枚举使用的固定 bcrypt 哈希（对应随机密码，不可用于登录）。
+var DummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
 // Authenticate 校验用户名/密码，成功返回管理员信息。
+// 用户名不存在时同样执行一次 bcrypt 对比，避免响应时间差暴露用户名是否存在。
 func (s *Store) Authenticate(username, password string) (*model.Admin, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	r, _, ok := s.findAdminByUsernameLocked(username)
-	if !ok {
-		return nil, ErrNotFound
+	var hash string
+	if ok {
+		hash = r.PasswordHash
+	} else {
+		hash = DummyHash
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(r.PasswordHash), []byte(password)); err != nil {
+	s.mu.Unlock()
+
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+		return nil, ErrAuthFailed
+	}
+	if !ok {
+		return nil, ErrAuthFailed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, _, ok = s.findAdminByUsernameLocked(username)
+	if !ok {
 		return nil, ErrAuthFailed
 	}
 	admin := r.Admin
 	return &admin, nil
 }
 
-// DeleteAdmin 删除指定管理员。
-func (s *Store) DeleteAdmin(id int64) error {
+// TokenVersion 返回管理员当前的令牌版本；管理员不存在时返回 false。
+func (s *Store) TokenVersion(id int64) (int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	_, i, ok := s.findAdminByIDLocked(id)
-	if !ok {
-		return ErrNotFound
-	}
-	s.data.Admins = append(s.data.Admins[:i], s.data.Admins[i+1:]...)
-	return s.save()
-}
-
-// AdminCount 返回管理员总数。
-func (s *Store) AdminCount() (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.data.Admins), nil
-}
-
-// SetAdminPassword 直接设置某管理员的密码（无需旧密码）。
-func (s *Store) SetAdminPassword(id int64, newPassword string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.setPasswordLocked(id, newPassword)
-}
-
-// setPasswordLocked 设置密码并落盘。调用方必须已持有 s.mu。
-func (s *Store) setPasswordLocked(id int64, newPassword string) error {
 	r, _, ok := s.findAdminByIDLocked(id)
 	if !ok {
-		return ErrNotFound
+		return 0, false
 	}
+	return r.TokenVersion, true
+}
+
+// VerifyAdminToken 校验管理员仍存在且令牌版本匹配（用于每次请求鉴权）。
+func (s *Store) VerifyAdminToken(id int64, version int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, _, ok := s.findAdminByIDLocked(id)
+	return ok && r.TokenVersion == version
+}
+
+// BumpTokenVersion 递增管理员令牌版本，使其此前签发的所有 JWT 立即失效。
+func (s *Store) BumpTokenVersion(id int64) error {
+	return s.mutate(func() error {
+		r, _, ok := s.findAdminByIDLocked(id)
+		if !ok {
+			return ErrNotFound
+		}
+		r.TokenVersion++
+		return nil
+	})
+}
+
+// DeleteAdmin 删除指定管理员，并保证至少保留一名管理员（锁内原子检查）。
+func (s *Store) DeleteAdmin(id int64) error {
+	return s.mutate(func() error {
+		_, i, ok := s.findAdminByIDLocked(id)
+		if !ok {
+			return ErrNotFound
+		}
+		if len(s.data.Admins) <= 1 {
+			return ErrLastAdmin
+		}
+		s.data.Admins = append(s.data.Admins[:i], s.data.Admins[i+1:]...)
+		return nil
+	})
+}
+
+// SetAdminPassword 直接设置某管理员的密码（无需旧密码），并使旧令牌失效。
+func (s *Store) SetAdminPassword(id int64, newPassword string) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	r.PasswordHash = string(hash)
-	return s.save()
+	return s.mutate(func() error {
+		r, _, ok := s.findAdminByIDLocked(id)
+		if !ok {
+			return ErrNotFound
+		}
+		r.PasswordHash = string(hash)
+		r.TokenVersion++
+		return nil
+	})
 }
 
-// ChangePassword 校验旧密码后修改指定管理员的密码。
+// ChangePassword 校验旧密码后修改指定管理员的密码，并使旧令牌失效。
 func (s *Store) ChangePassword(id int64, oldPassword, newPassword string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	r, _, ok := s.findAdminByIDLocked(id)
-	if !ok {
-		return ErrNotFound
+	var hash string
+	if ok {
+		hash = r.PasswordHash
+	} else {
+		hash = DummyHash
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(r.PasswordHash), []byte(oldPassword)); err != nil {
+	s.mu.Unlock()
+
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldPassword)); err != nil {
 		return ErrAuthFailed
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if !ok {
+		return ErrAuthFailed
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	r.PasswordHash = string(hash)
-	return s.save()
+	return s.mutate(func() error {
+		r, _, ok := s.findAdminByIDLocked(id)
+		if !ok {
+			return ErrNotFound
+		}
+		r.PasswordHash = string(newHash)
+		r.TokenVersion++
+		return nil
+	})
 }
 
 // ---------- 设备 ----------
 
-// CreateDevice 创建一台设备。
+// CreateDevice 创建一台设备。MAC 规范化后重复时返回 ErrDuplicate。
 func (s *Store) CreateDevice(d *model.Device) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	mac := model.NormalizeMAC(d.MAC)
 	now := time.Now().UTC()
-	d.ID = s.nextDeviceID()
-	d.CreatedAt = now
-	d.UpdatedAt = now
-	s.data.Devices = append(s.data.Devices, *d)
-	return d.ID, s.save()
+	var id int64
+	err := s.mutate(func() error {
+		for _, existing := range s.data.Devices {
+			if model.NormalizeMAC(existing.MAC) == mac {
+				return ErrDuplicate
+			}
+		}
+		id = s.nextDeviceID()
+		*d = model.Device{
+			ID:        id,
+			Name:      d.Name,
+			MAC:       mac,
+			Broadcast: d.Broadcast,
+			Notes:     d.Notes,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		s.data.Devices = append(s.data.Devices, *d)
+		return nil
+	})
+	return id, err
+}
+
+// CreateDevices 批量创建设备，跳过非法/重复 MAC，单次落盘；返回成功创建的设备。
+func (s *Store) CreateDevices(items []model.Device) ([]model.Device, error) {
+	now := time.Now().UTC()
+	var created []model.Device
+	err := s.mutate(func() error {
+		existing := make(map[string]bool, len(s.data.Devices))
+		for _, d := range s.data.Devices {
+			existing[model.NormalizeMAC(d.MAC)] = true
+		}
+		for _, it := range items {
+			mac := model.NormalizeMAC(it.MAC)
+			if _, err := net.ParseMAC(mac); err != nil || existing[mac] {
+				continue
+			}
+			it.ID = s.nextDeviceID()
+			it.MAC = mac
+			it.CreatedAt = now
+			it.UpdatedAt = now
+			s.data.Devices = append(s.data.Devices, it)
+			created = append(created, it)
+			existing[mac] = true
+		}
+		return nil
+	})
+	return created, err
 }
 
 // ListDevices 返回全部设备，按名称排序（不区分大小写）。
@@ -409,39 +570,41 @@ func (s *Store) GetDevice(id int64) (*model.Device, error) {
 	return &out, nil
 }
 
-// UpdateDevice 更新设备信息（保留原创建时间）。
+// UpdateDevice 更新设备信息（保留原创建时间），MAC 重复时返回 ErrDuplicate。
 func (s *Store) UpdateDevice(d *model.Device) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	mac := model.NormalizeMAC(d.MAC)
+	return s.mutate(func() error {
+		stored, ok := s.findDeviceByIDLocked(d.ID)
+		if !ok {
+			return ErrNotFound
+		}
+		for _, other := range s.data.Devices {
+			if other.ID != d.ID && model.NormalizeMAC(other.MAC) == mac {
+				return ErrDuplicate
+			}
+		}
+		stored.Name = d.Name
+		stored.MAC = mac
+		stored.Broadcast = d.Broadcast
+		stored.Notes = d.Notes
+		stored.UpdatedAt = time.Now().UTC()
 
-	stored, ok := s.findDeviceByIDLocked(d.ID)
-	if !ok {
-		return ErrNotFound
-	}
-	stored.Name = d.Name
-	stored.MAC = d.MAC
-	stored.Broadcast = d.Broadcast
-	stored.Notes = d.Notes
-	stored.UpdatedAt = time.Now().UTC()
-
-	// 回填 ID 与创建时间，让调用方拿到完整数据。
-	d.ID = stored.ID
-	d.CreatedAt = stored.CreatedAt
-	d.UpdatedAt = stored.UpdatedAt
-	return s.save()
+		// 回填 ID 与创建时间，让调用方拿到完整数据。
+		*d = *stored
+		return nil
+	})
 }
 
 // DeleteDevice 删除设备。
 func (s *Store) DeleteDevice(id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	i := s.findDeviceIndexLocked(id)
-	if i < 0 {
-		return ErrNotFound
-	}
-	s.data.Devices = append(s.data.Devices[:i], s.data.Devices[i+1:]...)
-	return s.save()
+	return s.mutate(func() error {
+		i := s.findDeviceIndexLocked(id)
+		if i < 0 {
+			return ErrNotFound
+		}
+		s.data.Devices = append(s.data.Devices[:i], s.data.Devices[i+1:]...)
+		return nil
+	})
 }
 
 // findDeviceIndexLocked 返回设备下标，未找到返回 -1。

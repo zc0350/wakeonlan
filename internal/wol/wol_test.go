@@ -1,0 +1,48 @@
+package wol
+
+import (
+	"net"
+	"testing"
+	"time"
+)
+
+func TestBuildMagicPacket(t *testing.T) {
+	mac, err := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildMagicPacket(mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkt) != 102 {
+		t.Fatalf("packet length = %d, want 102", len(pkt))
+	}
+	for i := 0; i < 6; i++ {
+		if pkt[i] != 0xFF {
+			t.Fatalf("sync byte %d = %x", i, pkt[i])
+		}
+	}
+	for i := 0; i < 16; i++ {
+		for j := 0; j < 6; j++ {
+			if pkt[6+i*6+j] != mac[j] {
+				t.Fatalf("mac repetition %d byte %d mismatch", i, j)
+			}
+		}
+	}
+	if _, err := buildMagicPacket(net.HardwareAddr{1, 2, 3}); err == nil {
+		t.Fatal("expected error for non-6-byte MAC")
+	}
+}
+
+func TestOptionsDefaultsAndLimits(t *testing.T) {
+	if o := (Options{}); o.attempts() != DefaultAttempts || o.interval() != DefaultInterval {
+		t.Fatalf("zero Options = (%d, %v), want (%d, %v)", o.attempts(), o.interval(), DefaultAttempts, DefaultInterval)
+	}
+	if o := (Options{Attempts: 999, Interval: time.Hour}); o.attempts() != maxAttempts || o.interval() != maxInterval {
+		t.Fatalf("oversized Options = (%d, %v)", o.attempts(), o.interval())
+	}
+	if o := (Options{Attempts: 2, Interval: 30 * time.Millisecond}); o.attempts() != 2 || o.interval() != 30*time.Millisecond {
+		t.Fatalf("custom Options = (%d, %v)", o.attempts(), o.interval())
+	}
+}

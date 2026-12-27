@@ -1,4 +1,4 @@
-# 持续集成：每次推送/PR 自动做 vet 与编译检查，尽早发现问题。
+# 持续集成：每次推送/PR 自动做 vet、测试与编译检查，尽早发现问题。
 name: ci
 
 on:
@@ -11,14 +11,17 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: "stable"
 
       - name: Vet
         run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
 
       - name: Build
         run: go build ./...
