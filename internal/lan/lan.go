@@ -30,6 +30,9 @@ type Host struct {
 // ErrARP 标识读取系统 ARP 表失败（服务端环境问题，非用户网段参数错误）。
 var ErrARP = errors.New("read system ARP table")
 
+// ErrBusy 表示当前并发扫描任务已达上限。
+var ErrBusy = errors.New("扫描任务繁忙，请稍后再试")
+
 // maxScanHosts 限制单次扫描的主机地址总数，防止误扫超大网段（如 0.0.0.0/0）。
 const maxScanHosts = 4096
 
@@ -43,6 +46,8 @@ var (
 	lookupAddr            = net.DefaultResolver.LookupAddr
 	hostnameLookupTimeout = 800 * time.Millisecond
 	hostnameStageTimeout  = 2 * time.Second
+	// arpCommandTimeout 限制外部 arp 命令的执行时长，避免子进程挂起拖垮扫描。
+	arpCommandTimeout = 3 * time.Second
 )
 
 // DefaultCIDRs 自动检测本机所有非回环 IPv4 地址所在的 /24 网段。
@@ -81,7 +86,7 @@ func Scan(cidrs []string) ([]Host, error) {
 	case scanSem <- struct{}{}:
 		defer func() { <-scanSem }()
 	default:
-		return nil, errors.New("扫描任务繁忙，请稍后再试")
+		return nil, ErrBusy
 	}
 
 	var targets []net.IP
@@ -145,25 +150,36 @@ func Scan(cidrs []string) ([]Host, error) {
 }
 
 // hostCount 纯算术计算网段可用主机数，不分配切片。
+// /31 按 RFC 3021 两个地址都可用，/32 为单个地址。
 func hostCount(ipnet *net.IPNet) uint64 {
 	ones, _ := ipnet.Mask.Size()
-	if ones >= 31 {
+	switch ones {
+	case 32:
 		return 1
+	case 31:
+		return 2
+	default:
+		return (uint64(1) << (32 - ones)) - 2
 	}
-	return (uint64(1) << (32 - ones)) - 2
 }
 
-// hostIPs 枚举网段内所有可用主机地址（排除网络地址与广播地址；/31、/32 原样返回）。
+// hostIPs 枚举网段内所有可用主机地址（/31 包含两个地址，/32 为单个地址）。
 func hostIPs(ipnet *net.IPNet) []net.IP {
 	base := ipnet.IP.To4()
 	ones, _ := ipnet.Mask.Size()
-	if ones >= 31 {
-		return []net.IP{base}
-	}
 	network := uint64(binary.BigEndian.Uint32(base))
-	size := uint64(1) << (32 - ones)
-	start := network + 1
-	end := network + size - 2
+
+	var start, end uint64
+	switch ones {
+	case 32:
+		start, end = network, network
+	case 31:
+		start, end = network, network+1
+	default:
+		size := uint64(1) << (32 - ones)
+		start = network + 1
+		end = network + size - 2
+	}
 
 	out := make([]net.IP, 0, end-start+1)
 	for i := start; i <= end; i++ {
@@ -228,6 +244,9 @@ func resolveHostnames(hosts []Host) {
 	for i := range hosts {
 		ips[i] = hosts[i].IP
 	}
+	// 在启动 goroutine 前捕获函数值与超时参数，保证测试替换包级变量时不存在数据竞争。
+	lookup := lookupAddr
+	lookupTimeout := hostnameLookupTimeout
 	names := make([]string, len(hosts))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -235,11 +254,11 @@ func resolveHostnames(hosts []Host) {
 		wg.Add(1)
 		go func(i int, ip string) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), hostnameLookupTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 			defer cancel()
 			// 使用系统解析器（Windows 上可利用 NetBIOS/DNS 缓存拿到主机名），
 			// 即使个别查询不受 ctx 控制拖尾，外层总预算也会保证整体时长。
-			resolved, err := lookupAddr(ctx, ip)
+			resolved, err := lookup(ctx, ip)
 			if err != nil || len(resolved) == 0 {
 				return
 			}

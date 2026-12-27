@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -53,11 +54,22 @@ func TestOpenAndTokenVersion(t *testing.T) {
 		t.Fatalf("expected ErrAuthFailed, got %v", err)
 	}
 
-	if err := s.BumpTokenVersion(admins[0].ID); err != nil {
-		t.Fatal(err)
+	revoked, err := s.RevokeAdminToken(admins[0].ID, 1)
+	if err != nil || !revoked {
+		t.Fatalf("RevokeAdminToken(id, 1) = %v, %v; want true, nil", revoked, err)
 	}
 	if s.VerifyAdminToken(admins[0].ID, 1) || !s.VerifyAdminToken(admins[0].ID, 2) {
 		t.Fatal("token version bump did not invalidate old token")
+	}
+	// 已失效版本再次退出不得继续递增，也不能影响当前会话。
+	if revoked, err := s.RevokeAdminToken(admins[0].ID, 1); err != nil || revoked {
+		t.Fatalf("stale RevokeAdminToken = %v, %v; want false, nil", revoked, err)
+	}
+	if !s.VerifyAdminToken(admins[0].ID, 2) {
+		t.Fatal("stale revoke changed current token version")
+	}
+	if revoked, err := s.RevokeAdminToken(9999, 1); err != nil || revoked {
+		t.Fatalf("missing admin RevokeAdminToken = %v, %v; want false, nil", revoked, err)
 	}
 	if err := s.ChangePassword(admins[0].ID, "admin123", "newpass123"); err != nil {
 		t.Fatal(err)
@@ -184,6 +196,52 @@ func TestAdminUsernameCaseInsensitive(t *testing.T) {
 	}
 	if _, _, err := s.Authenticate("ADMIN", "admin123"); err != nil {
 		t.Fatalf("case-insensitive authenticate failed: %v", err)
+	}
+}
+
+func TestCreateAdminValidatesAndTrimsUsername(t *testing.T) {
+	s := newStore(t)
+	for _, name := range []string{"", "   ", strings.Repeat("a", model.MaxUsernameBytes+1)} {
+		if err := s.CreateAdmin(name, "pass1234"); !errors.Is(err, ErrInvalidUsername) {
+			t.Fatalf("CreateAdmin(%q) err = %v, want ErrInvalidUsername", name, err)
+		}
+	}
+	if err := s.CreateAdmin("  bob  ", "pass1234"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Authenticate("bob", "pass1234"); err != nil {
+		t.Fatalf("trimmed admin cannot authenticate: %v", err)
+	}
+}
+
+func TestOpenTrimsDefaultAdmin(t *testing.T) {
+	cfg := &config.Config{
+		DBPath:          filepath.Join(t.TempDir(), "wol.json"),
+		DefaultAdmin:    "  root  ",
+		DefaultPassword: "admin123",
+	}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admins := s.ListAdmins()
+	if len(admins) != 1 || admins[0].Username != "root" {
+		t.Fatalf("default admin not trimmed: %+v", admins)
+	}
+	if _, _, err := s.Authenticate("root", "admin123"); err != nil {
+		t.Fatalf("trimmed default admin cannot authenticate: %v", err)
+	}
+}
+
+func TestFailedCreateDeviceDoesNotMutateInput(t *testing.T) {
+	s := newStore(t)
+	s.path = filepath.Join(t.TempDir(), "missing-dir", "wol.json")
+	d := &model.Device{Name: "PC", MAC: "aa-bb-cc-dd-ee-ff"}
+	if _, err := s.CreateDevice(d); err == nil {
+		t.Fatal("expected save error")
+	}
+	if d.ID != 0 || d.MAC != "aa-bb-cc-dd-ee-ff" {
+		t.Fatalf("failed CreateDevice mutated caller input: %+v", d)
 	}
 }
 

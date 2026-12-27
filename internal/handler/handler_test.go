@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"wol/internal/config"
 	"wol/internal/db"
+	"wol/internal/model"
 )
 
 func newTestHandler(t *testing.T) (*Handler, http.Handler, *db.Store) {
@@ -395,6 +398,88 @@ func TestTrustedProxyClientIPAndIPv6Aggregation(t *testing.T) {
 	}
 	if a, b := mk("2001:db8:1:2::1"), mk("2001:db8:1:3::1"); a == b {
 		t.Fatalf("different IPv6 /64 prefixes aggregated: %s", a)
+	}
+}
+
+func TestFailBucketWindowExpires(t *testing.T) {
+	h := &Handler{loginFails: make(map[string]*failBucket)}
+	now := time.Now()
+	h.loginMu.Lock()
+	defer h.loginMu.Unlock()
+
+	for i := 0; i < maxLoginFails-1; i++ {
+		if !h.consumeFailLocked(now, "k", maxLoginFails, loginLockout) {
+			t.Fatal("unexpected rejection before reaching threshold")
+		}
+	}
+	if h.loginFails["k"].count != maxLoginFails-1 {
+		t.Fatalf("count = %d, want %d", h.loginFails["k"].count, maxLoginFails-1)
+	}
+	later := now.Add(loginLockout + time.Second)
+	h.pruneFailsLocked(later)
+	if _, ok := h.loginFails["k"]; ok {
+		t.Fatal("expired unlocked failure bucket was not pruned")
+	}
+
+	// 计数窗口外的旧失败不得把本次失败累计成锁定。
+	for i := 0; i < maxLoginFails-1; i++ {
+		h.consumeFailLocked(now, "k2", maxLoginFails, loginLockout)
+	}
+	if !h.consumeFailLocked(later, "k2", maxLoginFails, loginLockout) {
+		t.Fatal("unexpected rejection")
+	}
+	b := h.loginFails["k2"]
+	if b.count != 1 || !b.until.IsZero() {
+		t.Fatalf("old failures were carried into new window: count=%d until=%v", b.count, b.until)
+	}
+}
+
+func TestTrustedProxyMappedCIDRNormalized(t *testing.T) {
+	prefixes, err := parseTrustedProxies([]string{"::ffff:10.0.0.0/104"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prefixes) != 1 || prefixes[0].String() != "10.0.0.0/8" {
+		t.Fatalf("mapped CIDR normalized to %v, want 10.0.0.0/8", prefixes)
+	}
+	if _, err := parseTrustedProxies([]string{"::ffff:0:0/64"}); err == nil {
+		t.Fatal("expected error for IPv4-mapped prefix shorter than /96")
+	}
+	h := &Handler{trustedProxies: prefixes}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.1.2.3:456"
+	req.Header.Set("X-Forwarded-For", "203.0.113.77")
+	if got := h.clientIP(req); got != "203.0.113.77" {
+		t.Fatalf("normalized trusted proxy CIDR not applied: got %s", got)
+	}
+}
+
+func TestBatchWakeCancelledReportsError(t *testing.T) {
+	h, _, store := newTestHandler(t)
+	if _, err := store.CreateDevice(&model.Device{
+		Name:      "PC",
+		MAC:       "AA:BB:CC:DD:EE:FF",
+		Broadcast: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/devices/wake", strings.NewReader(`{"ids":[1]}`))
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	h.wakeDevices(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Results []wakeResult `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Results) != 1 || out.Results[0].Error == "" {
+		t.Fatalf("cancelled batch wake did not report error: %+v", out)
 	}
 }
 

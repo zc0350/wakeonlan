@@ -41,6 +41,10 @@ func (h *Handler) createAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.CreateAdmin(req.Username, req.Password); err != nil {
+		if errors.Is(err, db.ErrInvalidUsername) {
+			writeError(w, http.StatusBadRequest, "用户名不能为空且长度不能超过 64 字节")
+			return
+		}
 		if errors.Is(err, db.ErrDuplicate) {
 			writeError(w, http.StatusConflict, "该用户名已存在")
 			return

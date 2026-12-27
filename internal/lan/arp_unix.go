@@ -3,6 +3,7 @@
 package lan
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -32,7 +33,9 @@ func readProcARP() ([]arpEntry, error) {
 // parseArpCommand 解析 `arp -an` 输出（BSD/macOS 风格）：
 // ? (192.168.1.1) at aa:bb:cc:dd:ee:ff on eth0
 func parseArpCommand() ([]arpEntry, error) {
-	out, err := exec.Command("arp", "-an").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), arpCommandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "arp", "-an").Output()
 	if err != nil {
 		return nil, fmt.Errorf("%w（/proc/net/arp 与 arp 命令均不可用）: %v", ErrARP, err)
 	}

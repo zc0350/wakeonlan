@@ -20,6 +20,20 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadTrimsDefaultAdminAndListenAddr(t *testing.T) {
+	t.Setenv("WOOL_DEFAULT_ADMIN", "  root  ")
+	t.Setenv("WOOL_LISTEN_ADDR", " :25353 ")
+	cfg := Load()
+	if cfg.DefaultAdmin != "root" || cfg.ListenAddr != ":25353" {
+		t.Fatalf("values not trimmed: admin=%q listen=%q", cfg.DefaultAdmin, cfg.ListenAddr)
+	}
+	// 全空白用户名回退默认值，避免创建无法登录的管理员。
+	t.Setenv("WOOL_DEFAULT_ADMIN", "   ")
+	if cfg := Load(); cfg.DefaultAdmin != "admin" {
+		t.Fatalf("blank admin did not fall back to default: %q", cfg.DefaultAdmin)
+	}
+}
+
 func TestLoadOverrides(t *testing.T) {
 	t.Setenv("WOOL_DATA_PATH", "/tmp/wol.json")
 	t.Setenv("WOOL_JWT_SECRET", "0123456789abcdef0123456789abcdef")

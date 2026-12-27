@@ -31,6 +31,11 @@ const maxInterval = 5 * time.Second
 // 防止极端配置（如 20 次 × 5s）超过 HTTP 写超时导致请求悬挂。
 const MaxWakeDuration = 30 * time.Second
 
+// lookupHostIPv4 抽成变量便于测试替换与模拟慢解析。
+var lookupHostIPv4 = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip4", host)
+}
+
 // Options 控制魔术包的发送行为。零值/非法字段自动回退到包级默认值。
 type Options struct {
 	// Attempts 是魔术包发送次数；<=0 时使用 DefaultAttempts，超过 20 按 20 处理。
@@ -97,9 +102,9 @@ func WakeContext(ctx context.Context, macStr, broadcast string, opts Options) er
 		return err
 	}
 
-	addr, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(broadcast, fmt.Sprintf("%d", DefaultPort)))
+	addr, err := resolveBroadcast(ctx, broadcast)
 	if err != nil {
-		return fmt.Errorf("resolve broadcast address: %w", err)
+		return err
 	}
 
 	// 使用 DialUDP 建立到广播地址的连接；标准库已为 UDP socket 默认设置 SO_BROADCAST。
@@ -114,15 +119,12 @@ func WakeContext(ctx context.Context, macStr, broadcast string, opts Options) er
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				return fmt.Errorf("send magic packet: %w", lastErr)
-			}
 			return err
 		}
 		if _, err := conn.Write(packet); err != nil {
 			lastErr = err
 			if err := sleepCtx(ctx, 50*time.Millisecond); err != nil {
-				return fmt.Errorf("send magic packet: %w", lastErr)
+				return err
 			}
 			continue
 		}
@@ -138,6 +140,27 @@ func WakeContext(ctx context.Context, macStr, broadcast string, opts Options) er
 		return fmt.Errorf("send magic packet: %w", lastErr)
 	}
 	return nil
+}
+
+// resolveBroadcast 在 ctx 约束下解析广播地址：
+// IPv4 字面量直接使用；兼容历史数据里的主机名时通过可取消的 DNS 查询解析为 IPv4。
+func resolveBroadcast(ctx context.Context, broadcast string) (*net.UDPAddr, error) {
+	host := strings.TrimSpace(broadcast)
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return &net.UDPAddr{IP: v4, Port: DefaultPort}, nil
+		}
+	}
+	ips, err := lookupHostIPv4(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve broadcast address: %w", err)
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			return &net.UDPAddr{IP: v4, Port: DefaultPort}, nil
+		}
+	}
+	return nil, fmt.Errorf("resolve broadcast address: no IPv4 address for %q", broadcast)
 }
 
 // sleepCtx 等待 d，期间 ctx 被取消则立即返回 ctx.Err()。

@@ -209,7 +209,11 @@ func generateSecret() (string, error) {
 func (s *Store) mutate(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutateLocked(fn)
+}
 
+// mutateLocked 与 mutate 相同，但要求调用方已持有 s.mu。
+func (s *Store) mutateLocked(fn func() error) error {
 	snapshot, err := json.Marshal(s.data)
 	if err != nil {
 		return fmt.Errorf("备份内存数据: %w", err)
@@ -302,8 +306,12 @@ func (s *Store) nextDeviceID() int64 {
 // ---------- 管理员 ----------
 
 // CreateAdmin 创建一个新管理员，密码会被 bcrypt 哈希后存储。
-// 用户名重复时返回 ErrDuplicate。
+// 用户名会去除首尾空白；为空或超长返回 ErrInvalidUsername，重复时返回 ErrDuplicate。
 func (s *Store) CreateAdmin(username, password string) error {
+	username = strings.TrimSpace(username)
+	if username == "" || len(username) > model.MaxUsernameBytes {
+		return ErrInvalidUsername
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
@@ -398,16 +406,23 @@ func (s *Store) VerifyAdminToken(id int64, version int64) bool {
 	return ok && r.TokenVersion == version
 }
 
-// BumpTokenVersion 递增管理员令牌版本，使其此前签发的所有 JWT 立即失效。
-func (s *Store) BumpTokenVersion(id int64) error {
-	return s.mutate(func() error {
-		r, _, ok := s.findAdminByIDLocked(id)
-		if !ok {
-			return ErrNotFound
-		}
+// RevokeAdminToken 仅当管理员存在且当前令牌版本等于 version 时，在同一把锁内
+// 递增令牌版本并落盘。返回是否发生了递增；版本不匹配或管理员不存在时不做任何写入。
+// 这样并发 logout 同一有效令牌最多只会递增一次，已失效的旧令牌也不会踢掉新会话。
+func (s *Store) RevokeAdminToken(id, version int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, _, ok := s.findAdminByIDLocked(id)
+	if !ok || r.TokenVersion != version {
+		return false, nil
+	}
+	if err := s.mutateLocked(func() error {
 		r.TokenVersion++
 		return nil
-	})
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // DeleteAdmin 删除指定管理员，并保证至少保留一名管理员（锁内原子检查）。
@@ -482,22 +497,22 @@ func (s *Store) ChangePassword(id int64, oldPassword, newPassword string) error 
 // ---------- 设备 ----------
 
 // CreateDevice 创建一台设备。MAC 规范化后重复时返回 ErrDuplicate。
+// 仅在落盘成功后才回填调用方传入的 d，避免写失败时调用方看到未持久化的状态。
 func (s *Store) CreateDevice(d *model.Device) (int64, error) {
 	if !model.ValidMAC(d.MAC) {
 		return 0, ErrInvalidMAC
 	}
 	mac := model.NormalizeMAC(d.MAC)
 	now := time.Now().UTC()
-	var id int64
+	var created model.Device
 	err := s.mutate(func() error {
 		for _, existing := range s.data.Devices {
 			if model.NormalizeMAC(existing.MAC) == mac {
 				return ErrDuplicate
 			}
 		}
-		id = s.nextDeviceID()
-		*d = model.Device{
-			ID:        id,
+		created = model.Device{
+			ID:        s.nextDeviceID(),
 			Name:      d.Name,
 			MAC:       mac,
 			Broadcast: d.Broadcast,
@@ -505,10 +520,14 @@ func (s *Store) CreateDevice(d *model.Device) (int64, error) {
 			CreatedAt: now,
 			UpdatedAt: now,
 		}
-		s.data.Devices = append(s.data.Devices, *d)
+		s.data.Devices = append(s.data.Devices, created)
 		return nil
 	})
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	*d = created
+	return created.ID, nil
 }
 
 // CreateDevices 批量创建设备，跳过非法/重复 MAC，单次落盘；返回成功创建的设备。
@@ -574,12 +593,14 @@ func (s *Store) GetDevice(id int64) (*model.Device, bool) {
 }
 
 // UpdateDevice 更新设备信息（保留原创建时间），MAC 重复时返回 ErrDuplicate。
+// 仅在落盘成功后才回填调用方传入的 d。
 func (s *Store) UpdateDevice(d *model.Device) error {
 	if !model.ValidMAC(d.MAC) {
 		return ErrInvalidMAC
 	}
 	mac := model.NormalizeMAC(d.MAC)
-	return s.mutate(func() error {
+	var updated model.Device
+	err := s.mutate(func() error {
 		stored, ok := s.findDeviceByIDLocked(d.ID)
 		if !ok {
 			return ErrNotFound
@@ -594,11 +615,14 @@ func (s *Store) UpdateDevice(d *model.Device) error {
 		stored.Broadcast = d.Broadcast
 		stored.Notes = d.Notes
 		stored.UpdatedAt = time.Now().UTC()
-
-		// 回填 ID 与创建时间，让调用方拿到完整数据。
-		*d = *stored
+		updated = *stored
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	*d = updated
+	return nil
 }
 
 // DeleteDevice 删除设备。

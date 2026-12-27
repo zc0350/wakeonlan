@@ -16,3 +16,6 @@ var ErrLastAdmin = errors.New("cannot delete the last admin")
 
 // ErrInvalidMAC 表示设备 MAC 不是合法的 6 字节以太网地址。
 var ErrInvalidMAC = errors.New("invalid MAC address")
+
+// ErrInvalidUsername 表示管理员用户名为空或超过长度上限。
+var ErrInvalidUsername = errors.New("invalid username")

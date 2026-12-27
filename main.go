@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -80,6 +81,9 @@ func main() {
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux, webFS)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           mux,
@@ -88,10 +92,10 @@ func main() {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		// 所有请求上下文继承信号 ctx：收到 SIGTERM 时立即取消在途请求，
+		// 让批量唤醒等长请求尽快退出，而不是等 5s 关闭超时后被硬截断。
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -131,6 +135,13 @@ func isAllDigits(s string) bool {
 
 // browseURL 根据监听地址生成可访问的浏览器 URL。
 func browseURL(listen string) string {
+	if host, port, err := net.SplitHostPort(listen); err == nil {
+		// 监听在通配地址时，本机浏览器应访问 localhost 而不是 0.0.0.0 / [::]。
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "localhost"
+		}
+		return "http://" + net.JoinHostPort(host, port) + "/"
+	}
 	if strings.HasPrefix(listen, ":") {
 		return "http://localhost" + listen + "/"
 	}

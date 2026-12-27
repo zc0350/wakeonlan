@@ -21,6 +21,7 @@ import (
 	"wol/internal/auth"
 	"wol/internal/config"
 	"wol/internal/db"
+	"wol/internal/model"
 )
 
 // 用于在请求上下文中保存当前登录管理员信息的键。
@@ -36,8 +37,8 @@ const (
 	maxBodyBytes = 1 << 20 // 1 MiB
 	// minJWTSecretBytes 是 JWT 密钥的最小长度（字符/字节），过短密钥一律拒绝启动。
 	minJWTSecretBytes = 32
-	// maxUsernameBytes 是新建管理员用户名的长度上限。
-	maxUsernameBytes = 64
+	// maxUsernameBytes 是新建管理员用户名的长度上限（与 Store 层校验保持一致）。
+	maxUsernameBytes = model.MaxUsernameBytes
 	// maxLoginFails / maxPwdFails / loginLockout 控制密码猜测失败限速。
 	maxLoginFails = 5
 	maxPwdFails   = 5
@@ -49,8 +50,9 @@ const (
 )
 
 type failBucket struct {
-	count int
-	until time.Time
+	count    int
+	until    time.Time
+	lastFail time.Time
 }
 
 // Handler 持有依赖并对外提供 HTTP 处理能力。
@@ -90,6 +92,14 @@ func parseTrustedProxies(items []string) ([]netip.Prefix, error) {
 			p, err := netip.ParsePrefix(s)
 			if err != nil {
 				return nil, fmt.Errorf("无效的可信代理网段 %q: %w", s, err)
+			}
+			// 统一把 IPv4-mapped IPv6 网段（如 ::ffff:10.0.0.0/104）转换为对应的 IPv4 网段，
+			// 因为 clientIP 会把请求地址 Unmap 成 IPv4，否则配置的网段永远匹配不上。
+			if p.Addr().Is4In6() {
+				if p.Bits() < 96 {
+					return nil, fmt.Errorf("无效的可信代理网段 %q: IPv4 映射网段前缀长度不能小于 /96", s)
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
 			}
 			out = append(out, p.Masked())
 			continue
@@ -356,19 +366,29 @@ func bucketLocked(b *failBucket, now time.Time) bool {
 	return b != nil && !b.until.IsZero() && now.Before(b.until)
 }
 
-// pruneFailsLocked 清理已过期的锁定桶，并在桶数量达到上限时淘汰非本次使用的桶，
-// 确保新的失败永远能被记录，限速不会因表满而失效。调用方必须持有 h.loginMu。
+// pruneFailsLocked 清理已过期或超过计数窗口的失败桶，并在桶数量达到上限时淘汰非本次使用的桶，
+// 确保新的失败永远能被记录，限速不会因表满或永久累计而失效。调用方必须持有 h.loginMu。
 func (h *Handler) pruneFailsLocked(now time.Time, keep ...string) {
 	protected := make(map[string]bool, len(keep))
 	for _, k := range keep {
 		protected[k] = true
 	}
-	// 无论是否达到上限都清理已过期的锁定桶，避免过期键长期占用内存。
+	// 无论是否达到上限都清理过期桶与窗口外的未锁定计数，避免历史偶发失败跨天累积。
 	for k, e := range h.loginFails {
-		if protected[k] || e == nil {
+		if protected[k] {
 			continue
 		}
-		if !e.until.IsZero() && !now.Before(e.until) {
+		if e == nil {
+			delete(h.loginFails, k)
+			continue
+		}
+		if !e.until.IsZero() {
+			if !now.Before(e.until) {
+				delete(h.loginFails, k)
+			}
+			continue
+		}
+		if !e.lastFail.IsZero() && now.Sub(e.lastFail) > loginLockout {
 			delete(h.loginFails, k)
 		}
 	}
@@ -388,7 +408,7 @@ func (h *Handler) pruneFailsLocked(now time.Time, keep ...string) {
 }
 
 // consumeFailLocked 在锁内原子检查并预留一次失败计数，消除检查与计数之间的竞态。
-// 达到阈值时进入 lockout；调用方必须持有 h.loginMu。
+// 失败计数只在 loginLockout 时间窗口内累计；达到阈值时进入 lockout。调用方必须持有 h.loginMu。
 func (h *Handler) consumeFailLocked(now time.Time, key string, maxFails int, lockout time.Duration) bool {
 	e := h.loginFails[key]
 	if e == nil {
@@ -398,11 +418,16 @@ func (h *Handler) consumeFailLocked(now time.Time, key string, maxFails int, loc
 		// 锁定已过期，重新开始计数。
 		e.count = 0
 		e.until = time.Time{}
+		e.lastFail = time.Time{}
+	} else if e.until.IsZero() && !e.lastFail.IsZero() && now.Sub(e.lastFail) > loginLockout {
+		// 未锁定但上一次失败已超出计数窗口，重新开始计数。
+		e.count = 0
 	}
 	if bucketLocked(e, now) {
 		return false
 	}
 	e.count++
+	e.lastFail = now
 	if e.count >= maxFails {
 		e.until = now.Add(lockout)
 		e.count = 0
@@ -520,11 +545,14 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		if err != nil || bumped[claims.AdminID] {
 			continue
 		}
-		if !h.store.VerifyAdminToken(claims.AdminID, claims.TokenVersion) {
-			continue
+		revoked, err := h.store.RevokeAdminToken(claims.AdminID, claims.TokenVersion)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "退出登录失败，请稍后重试")
+			return
 		}
-		bumped[claims.AdminID] = true
-		_ = h.store.BumpTokenVersion(claims.AdminID)
+		if revoked {
+			bumped[claims.AdminID] = true
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     "token",

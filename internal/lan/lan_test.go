@@ -2,6 +2,7 @@ package lan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -17,7 +18,7 @@ func TestHostCount(t *testing.T) {
 		{"10.0.0.0/8", 16777214},
 		{"192.168.1.0/24", 254},
 		{"192.168.1.0/30", 2},
-		{"192.168.1.0/31", 1},
+		{"192.168.1.0/31", 2},
 		{"192.168.1.5/32", 1},
 	}
 	for _, c := range cases {
@@ -36,6 +37,29 @@ func TestHostIPs(t *testing.T) {
 	ips := hostIPs(ipnet)
 	if len(ips) != 2 || ips[0].String() != "192.168.1.1" || ips[1].String() != "192.168.1.2" {
 		t.Fatalf("unexpected hostIPs: %v", ips)
+	}
+	// RFC 3021：/31 两个地址均可用。
+	_, ipnet, _ = net.ParseCIDR("192.168.1.0/31")
+	ips = hostIPs(ipnet)
+	if len(ips) != 2 || ips[0].String() != "192.168.1.0" || ips[1].String() != "192.168.1.1" {
+		t.Fatalf("unexpected /31 hostIPs: %v", ips)
+	}
+	_, ipnet, _ = net.ParseCIDR("192.168.1.5/32")
+	ips = hostIPs(ipnet)
+	if len(ips) != 1 || ips[0].String() != "192.168.1.5" {
+		t.Fatalf("unexpected /32 hostIPs: %v", ips)
+	}
+}
+
+func TestScanBusyReturnsErrBusy(t *testing.T) {
+	scanSem <- struct{}{}
+	scanSem <- struct{}{}
+	defer func() {
+		<-scanSem
+		<-scanSem
+	}()
+	if _, err := Scan([]string{"192.168.1.0/24"}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("Scan when busy err = %v, want ErrBusy", err)
 	}
 }
 
@@ -85,8 +109,10 @@ func TestResolveHostnamesTimeoutDoesNotTouchHosts(t *testing.T) {
 		lookupAddr, hostnameStageTimeout = oldLookup, oldStage
 	}()
 	gate := make(chan struct{})
+	done := make(chan struct{})
 	lookupAddr = func(ctx context.Context, ip string) ([]string, error) {
 		<-gate // 模拟系统解析器无视 ctx 长时间不返回
+		close(done)
 		return []string{"late-host."}, nil
 	}
 	hostnameStageTimeout = 30 * time.Millisecond
@@ -100,7 +126,11 @@ func TestResolveHostnamesTimeoutDoesNotTouchHosts(t *testing.T) {
 		t.Fatalf("timed-out hostname leaked into result: %q", hosts[0].Hostname)
 	}
 	close(gate)
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("late lookup did not finish")
+	}
 }
 
 func TestResolveHostnamesSuccess(t *testing.T) {

@@ -3,6 +3,7 @@
 package lan
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -13,7 +14,9 @@ import (
 // 数据行格式：192.168.1.1          aa-bb-cc-dd-ee-ff     动态
 // 中文系统的类型列为 GBK 编码可能乱码，但 IP/MAC 为 ASCII 不受影响。
 func readARP() ([]arpEntry, error) {
-	out, err := exec.Command("arp", "-a").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), arpCommandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "arp", "-a").Output()
 	if err != nil {
 		return nil, fmt.Errorf("%w（执行 arp -a 失败）: %v", ErrARP, err)
 	}

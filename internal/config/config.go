@@ -40,11 +40,16 @@ func splitEnvList(v string) []string {
 func Load() *Config {
 	// 数据文件路径：优先 WOOL_DATA_PATH；兼容旧变量名 WOOL_DB_PATH。
 	dataPath := getEnv("WOOL_DATA_PATH", getEnv("WOOL_DB_PATH", "wol.json"))
+	// 用户名与监听地址去除首尾空白；用户名全为空白时回退默认值，避免创建无法登录的账号。
+	defaultAdmin := strings.TrimSpace(getEnv("WOOL_DEFAULT_ADMIN", "admin"))
+	if defaultAdmin == "" {
+		defaultAdmin = "admin"
+	}
 	return &Config{
 		DBPath:          dataPath,
-		ListenAddr:      getEnv("WOOL_LISTEN_ADDR", ""),
+		ListenAddr:      strings.TrimSpace(getEnv("WOOL_LISTEN_ADDR", "")),
 		JWTSecret:       getEnv("WOOL_JWT_SECRET", ""),
-		DefaultAdmin:    getEnv("WOOL_DEFAULT_ADMIN", "admin"),
+		DefaultAdmin:    defaultAdmin,
 		DefaultPassword: getEnv("WOOL_DEFAULT_PASSWORD", "admin123"),
 		TrustedProxies:  splitEnvList(getEnv("WOOL_TRUSTED_PROXIES", "")),
 	}

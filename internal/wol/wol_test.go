@@ -78,6 +78,25 @@ func TestWakeContextCancelled(t *testing.T) {
 	}
 }
 
+func TestWakeContextResolveHonoursContext(t *testing.T) {
+	oldLookup := lookupHostIPv4
+	defer func() { lookupHostIPv4 = oldLookup }()
+	lookupHostIPv4 = func(ctx context.Context, host string) ([]net.IP, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := WakeContext(ctx, "aa:bb:cc:dd:ee:ff", "legacy-host.invalid", Options{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WakeContext err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("WakeContext did not cancel hostname resolution promptly: %v", elapsed)
+	}
+}
+
 func TestWakeContextDeadlineInterruptsSleep(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()

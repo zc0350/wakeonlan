@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// MaxUsernameBytes 是管理员用户名允许的最大字节数（按 UTF-8 字节计）。
+const MaxUsernameBytes = 64
+
 // ParseMAC 解析并校验 6 字节以太网 MAC 地址；EUI-64 等非 6 字节地址会被拒绝，
 // 因为 Wake-on-LAN 魔术包只支持 6 字节 MAC。
 func ParseMAC(mac string) (net.HardwareAddr, error) {

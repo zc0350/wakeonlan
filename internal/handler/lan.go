@@ -28,7 +28,10 @@ func (h *Handler) scanLAN(w http.ResponseWriter, r *http.Request) {
 	hosts, err := lan.Scan(cidrs)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, lan.ErrARP) {
+		switch {
+		case errors.Is(err, lan.ErrBusy):
+			status = http.StatusTooManyRequests
+		case errors.Is(err, lan.ErrARP):
 			status = http.StatusInternalServerError
 		}
 		writeError(w, status, err.Error())
@@ -99,6 +102,14 @@ func (h *Handler) batchCreateDevices(w http.ResponseWriter, r *http.Request) {
 			Broadcast: broadcast,
 			Notes:     strings.TrimSpace(it.Notes),
 		})
+	}
+	if len(items) == 0 {
+		// 所有条目均非法：无需触发一次无意义的落盘。
+		writeJSON(w, http.StatusOK, map[string]int{
+			"created": 0,
+			"skipped": len(req.Items),
+		})
+		return
 	}
 
 	created, err := h.store.CreateDevices(items)
